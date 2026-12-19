@@ -1,0 +1,90 @@
+//! Special-purpose predicates apply to the underlying IPv4 destination of mapped IPv6.
+
+pub fn is_loopback(ip: addr.IpAddr) -> bool {
+    match addr.unmap(ip) {
+        V4(a) => a.bits >> 24 == 127,
+        V6(a) => a.hi == 0 && a.lo == 1,
+    }
+}
+
+/// RFC 1918 private networks and RFC 4193 unique-local addresses.
+pub fn is_private(ip: addr.IpAddr) -> bool {
+    match addr.unmap(ip) {
+        V4(a) => a.bits >> 24 == 10 || a.bits & 0xfff00000 == 0xac100000 || a.bits >> 16 == 0xc0a8,
+        V6(a) => a.hi >> 57 == 0x7e,
+    }
+}
+
+pub fn is_link_local_unicast(ip: addr.IpAddr) -> bool {
+    match addr.unmap(ip) {
+        V4(a) => a.bits >> 16 == 0xa9fe,
+        V6(a) => a.hi & 0xffc0000000000000 == 0xfe80000000000000,
+    }
+}
+
+pub fn is_shared_cgnat(ip: addr.IpAddr) -> bool {
+    match addr.unmap(ip) {
+        V4(a) => a.bits & 0xffc00000 == 0x64400000,
+        V6(_) => false,
+    }
+}
+
+pub fn is_unspecified(ip: addr.IpAddr) -> bool {
+    match addr.unmap(ip) {
+        V4(a) => a.bits == 0,
+        V6(a) => a.hi == 0 && a.lo == 0,
+    }
+}
+
+pub fn is_multicast(ip: addr.IpAddr) -> bool {
+    match addr.unmap(ip) {
+        V4(a) => a.bits >> 28 == 14,
+        V6(a) => a.hi >> 56 == 255,
+    }
+}
+
+pub fn is_documentation(ip: addr.IpAddr) -> bool {
+    match addr.unmap(ip) {
+        V4(a) => a.bits >> 8 == 0xc00002 || a.bits >> 8 == 0xc63364 || a.bits >> 8 == 0xcb0071,
+        V6(a) => a.hi >> 32 == 0x20010db8 || a.hi >> 44 == 0x3fff0,
+    }
+}
+
+/// Conservative public destination policy. Excludes translation and transition
+/// prefixes, even when the network might route them. Does not consult local routes.
+pub fn is_global_unicast(ip: addr.IpAddr) -> bool {
+    if is_documentation(ip) {
+        return false
+    }
+    match addr.unmap(ip) {
+        V4(a) => {
+            let n = a.bits
+            if n >> 8 == 0xc00000 {
+                return n == 0xc0000009 || n == 0xc000000a
+            }
+            n >> 24 != 0
+                && n >> 24 < 224
+                && n >> 8 != 0xc05863
+                && n & 0xfffe0000 != 0xc6120000
+                && !is_private(ip)
+                && !is_link_local_unicast(ip)
+                && !is_shared_cgnat(ip)
+                && !is_loopback(ip)
+        },
+        V6(a) => {
+            let h = a.hi
+            if h >> 61 != 1 || h >> 48 == 0x2002 {
+                return false
+            }
+            // Only globally reachable exceptions within the IETF 2001::/23.
+            if h & 0xfffffe0000000000 == 0x2001000000000000 {
+                return (h == 0x2001000100000000 && a.lo >= 1 && a.lo <= 3)
+                    || h >> 32 == 0x20010003
+                    || h >> 16 == 0x200100040112
+                    || h >> 36 == 0x2001002
+                    || h >> 36 == 0x2001003
+            }
+            true
+        },
+    }
+}

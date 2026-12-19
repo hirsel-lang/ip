@@ -1,0 +1,175 @@
+//! Family-preserving CIDR arithmetic. Prefixes retain host bits until masked.
+
+pub opaque type Ipv4Prefix: key + send {
+    ip: addr.Ipv4,
+    bits: u64
+}
+
+pub opaque type Ipv6Prefix: key + send {
+    ip: addr.Ipv6,
+    bits: u64
+}
+
+pub type Prefix: key + send = Net4(Ipv4Prefix) | Net6(Ipv6Prefix)
+
+pub type Error: key = InvalidAddress | InvalidLength | MissingSlash
+
+pub fn new(ip: addr.IpAddr, bits: u64) -> Result[Prefix, Error] {
+    if bits > addr.width(ip) {
+        return Error(InvalidLength)
+    }
+    match ip {
+        V4(a) => Ok(Net4(Ipv4Prefix(ip: clone(a), bits))),
+        V6(a) => Ok(Net6(Ipv6Prefix(ip: clone(a), bits))),
+    }
+}
+
+pub fn address(p: Prefix) -> addr.IpAddr {
+    match p {
+        Net4(n) => V4(clone(n.ip)),
+        Net6(n) => V6(clone(n.ip))
+    }
+}
+
+pub fn length(p: Prefix) -> u64 {
+    match p {
+        Net4(n) => n.bits,
+        Net6(n) => n.bits
+    }
+}
+
+pub fn parse(s: String) -> Result[Prefix, Error] {
+    let Some((host, field)) = string.split_once(s, "/") else {
+        return Error(MissingSlash)
+    }
+    let Ok(ip) = addr.parse(host) else {
+        return Error(InvalidAddress)
+    }
+    if string.byte_len(field) > 1 && string.starts_with(field, "0") {
+        return Error(InvalidLength)
+    }
+    let Ok(bits) = int.parse_uint(field, 10) else {
+        return Error(InvalidLength)
+    }
+    new(ip, bits)
+}
+
+pub fn format(p: Prefix) -> String {
+    "\(addr.format(address(p)))/\(length(p))"
+}
+
+const ONES: u64 = 0xffffffffffffffff
+
+fn word_mask(bits: u64) -> u64 {
+    if bits == 0 {
+        return 0
+    }
+    if bits >= 64 {
+        return ONES
+    }
+    ONES << (64 - bits)
+}
+
+fn mask32(bits: u64) -> u32 {
+    int.narrow(word_mask(bits) >> 32)
+}
+
+fn low_mask(bits: u64) -> u64 {
+    word_mask(int.saturating_sub(bits, 64))
+}
+
+pub fn net_mask(p: Prefix) -> addr.IpAddr {
+    match p {
+        Net4(n) => addr.v4(mask32(n.bits)),
+        Net6(n) => addr.v6(word_mask(n.bits), low_mask(n.bits)),
+    }
+}
+
+pub fn host_mask(p: Prefix) -> addr.IpAddr {
+    match p {
+        Net4(n) => addr.v4(mask32(n.bits) ^ 0xffffffff),
+        Net6(n) => addr.v6(word_mask(n.bits) ^ ONES, low_mask(n.bits) ^ ONES),
+    }
+}
+
+pub fn network(p: Prefix) -> addr.IpAddr {
+    match p {
+        Net4(n) => addr.v4(n.ip.bits & mask32(n.bits)),
+        Net6(n) => addr.v6(n.ip.hi & word_mask(n.bits), n.ip.lo & low_mask(n.bits)),
+    }
+}
+
+/// Inclusive last address. IPv6 has no broadcast delivery semantics.
+pub fn broadcast(p: Prefix) -> addr.IpAddr {
+    match p {
+        Net4(n) => addr.v4(n.ip.bits | (mask32(n.bits) ^ 0xffffffff)),
+        Net6(
+            n,
+        ) => addr.v6(n.ip.hi | (word_mask(n.bits) ^ ONES), n.ip.lo | (low_mask(n.bits) ^ ONES)),
+    }
+}
+
+pub fn masked(p: Prefix) -> Prefix {
+    result.unwrap(new(network(p), length(p)))
+}
+
+pub fn is_canonical(p: Prefix) -> bool {
+    address(p) == network(p)
+}
+
+pub fn contains(p: Prefix, ip: addr.IpAddr) -> bool {
+    match p {
+        Net4(n) => {
+            let V4(a) = ip else {
+                return false
+            }
+            (n.ip.bits ^ a.bits) & mask32(n.bits) == 0
+        },
+        Net6(n) => {
+            let V6(a) = ip else {
+                return false
+            }
+            (n.ip.hi ^ a.hi) & word_mask(n.bits) == 0 && (n.ip.lo ^ a.lo) & low_mask(n.bits) == 0
+        },
+    }
+}
+
+pub fn overlaps(a: Prefix, b: Prefix) -> bool {
+    if length(a) <= length(b) {
+        contains(a, address(b))
+    } else {
+        contains(b, address(a))
+    }
+}
+
+pub fn supernet(p: Prefix) -> Option[Prefix] {
+    if length(p) == 0 {
+        return None
+    }
+    Some(masked(result.unwrap(new(address(p), length(p) - 1))))
+}
+
+pub opaque type Subnets {
+    current: Option[Prefix],
+    last: addr.IpAddr,
+}
+
+/// Lazy, in increasing address order. Equal length yields the network itself.
+pub fn subnets(p: Prefix, bits: u64) -> Result[Subnets, Error] {
+    if bits < length(p) {
+        return Error(InvalidLength)
+    }
+    let first = new(network(p), bits)?
+    Ok(Subnets(current: Some(take first), last: broadcast(p)))
+}
+
+pub fn next_subnet(mut it: Subnets) -> Option[Prefix] {
+    let Some(p) = replace(mut it.current, None) else {
+        return None
+    }
+    let end = broadcast(p)
+    if end != it.last {
+        it.current = Some(result.unwrap(new(option.unwrap(addr.next(end)), length(p))))
+    }
+    Some(clone(p))
+}

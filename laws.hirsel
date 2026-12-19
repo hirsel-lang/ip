@@ -1,0 +1,436 @@
+fn ip(s: String) -> addr.IpAddr {
+    result.unwrap(addr.parse(s))
+}
+
+fn net(s: String) -> prefix.Prefix {
+    result.unwrap(prefix.parse(s))
+}
+
+fn canonical(input: String, expected: String) {
+    let a = ip(input)
+    if addr.format(a) != expected || ip(expected) != a {
+        fail("unexpected spelling for \(input)")
+    }
+}
+
+@test
+fn canonical_ipv6_and_mixed_literals() -> Result[(), ()] {
+    canonical("0.0.0.0", "0.0.0.0")
+    canonical("192.168.140.255", "192.168.140.255")
+    canonical("0:0:0:0:0:0:0:0", "::")
+    canonical("::0001", "::1")
+    canonical("fd7a:115c:a1e0:ab12:4843:cd96:626b:430b", "fd7a:115c:a1e0:ab12:4843:cd96:626b:430b")
+    canonical("fd7a:115c::626b:430b", "fd7a:115c::626b:430b")
+    canonical("fd7a:115c:a1e0:ab12:4843:cd96::", "fd7a:115c:a1e0:ab12:4843:cd96::")
+    canonical("fd7a:115c:a1e0:ab12:4843:cd96:626b::", "fd7a:115c:a1e0:ab12:4843:cd96:626b:0")
+    canonical("fd7a:115c:a1e0::4843:cd96:626b:430b", "fd7a:115c:a1e0:0:4843:cd96:626b:430b")
+    canonical("FD9E:1A04:F01D::1", "fd9e:1a04:f01d::1")
+    canonical("1:0:0:2:0:0:3:4", "1::2:0:0:3:4")
+    canonical("1:0:0:2:0:0:0:4", "1:0:0:2::4")
+    canonical("0:0:0:0:0:FFFF:c0a8:8cff", "::ffff:192.168.140.255")
+    canonical("1:2::ffff:192.168.140.255", "1:2::ffff:c0a8:8cff")
+    canonical("1:2:3:4:5:6:192.0.2.1", "1:2:3:4:5:6:c000:201")
+    canonical("::192.0.2.1", "::c000:201")
+    assert(ip("1.2.3.4") == addr.v4(0x01020304))
+    assert(ip("fd7a:115c::626b:430b") == addr.v6(0xfd7a115c00000000, 0x626b430b))
+    Ok(())
+}
+
+@test
+fn malformed_or_ambiguous_literals_are_rejected() -> Result[(), ()] {
+    for s in [
+        "",
+        "bad",
+        "1234",
+        "1.2.3.4%eth0",
+        ".1.2.3",
+        "1.2.3.",
+        "1..2.3",
+        "1.2.3.4.5",
+        "0300.0250.0214.0377",
+        "0xc0.0xa8.0x8c.0xff",
+        "192.168.12345",
+        "127.0.1",
+        "192.1234567",
+        "127.1",
+        "192.168.300.1",
+        "192.168.0.1.5.6",
+        "010.000.015.001",
+        "010.0.0.1",
+        "000001.00000002.00000003.000000004",
+        "::ffff:1.2.03.4",
+        "::ffff:1.2.3.z",
+        "1:2:3:4:5:6:7",
+        "1:2:3:4:5:6:7:8:9",
+        "1:2:3:4::5:6:7:8",
+        "fe801::1",
+        "fe80:tail:scal:e::",
+        "fe80::1%",
+        "fe80::1%eth0",
+        "ffff:ffff:ffff:ffff:ffff:ffff:ffff:192.168.140.255",
+        "ffff::ffff:ffff:ffff:ffff:ffff:ffff:192.168.140.255",
+        "::ffff:192.168.140.bad",
+        "fe80::1::1",
+        "fe80:1?:1",
+        "fe80:",
+        "0:0:0:0:0:ffff:0:00000",
+        "0:0:0:0:00000:ffff:127.1.2.3",
+        ":",
+        ":::",
+        "1:::2",
+        "::::",
+        "1.2.3.4::",
+        "::1.2.3.4:5",
+        "+1.2.3.4",
+        " 1.2.3.4",
+        "1.2.3.4 ",
+        "１.2.3.4",
+        "18446744073709551616.0.0.1",
+        "1.2.3.4.",
+    ] {
+        if let Ok(_) = addr.parse(s) {
+            fail("accepted \(s)")
+        }
+    }
+    Ok(())
+}
+
+fn groups(n: u64) -> String {
+    let mut out = ""
+    for i in 0u64 .. n {
+        if i > 0 {
+            string.push(mut out, ":")
+        }
+        string.push(mut out, "ffff")
+    }
+    take out
+}
+
+fn compressed(s: String, valid: bool) {
+    for bits in [0u64, 64u64, 128u64] {
+        let ok = match prefix.parse("\(s)/\(bits)") {
+            Ok(_) => true,
+            Error(_) => false
+        }
+        if ok != valid {
+            fail("incorrect group count for \(s)")
+        }
+    }
+}
+
+@test
+fn double_colon_must_omit_a_group_at_every_position() -> Result[(), ()] {
+    for n in 0u64 .. 10 {
+        for head in 0u64 .. (n + 1) {
+            compressed("\(groups(head))::\(groups(n - head))", n < 8)
+        }
+        compressed("\(groups(n))::192.0.2.1", n < 6)
+    }
+    Ok(())
+}
+
+@test
+fn ports_are_numeric_and_ipv6_requires_brackets() -> Result[(), ()] {
+    for s in ["1.2.3.4:80", "[2001:db8::1]:443", "[::]:0", "[::ffff:127.0.0.1]:65535"] {
+        assert(addr.format_addr_port(result.unwrap(addr.parse_addr_port(s))) == s)
+    }
+    assert(
+        addr.format_addr_port(result.unwrap(addr.parse_addr_port("[0000::0]:8080"))) == "[::]:8080",
+    )
+    for s in [
+        "",
+        "1.2.3.4",
+        "1.2.3.4:",
+        "1.2.3.4:+1",
+        "127.0.0.1:65536",
+        "127.0.0.1:-1",
+        "2001:db8::1:443",
+        "[1.2.3.4]:80",
+        "[::1:80",
+        "[::1]:",
+        ":80",
+        "localhost:80",
+    ] {
+        if let Ok(_) = addr.parse_addr_port(s) {
+            fail("accepted \(s)")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn address_arithmetic_carries_without_wrapping_families() -> Result[(), ()] {
+    assert(addr.prev(ip("0.0.0.0")) == None)
+    assert(addr.prev(ip("::")) == None)
+    assert(addr.next(ip("255.255.255.255")) == None)
+    assert(addr.next(ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")) == None)
+    assert(addr.next(ip("10.0.255.255")) == Some(ip("10.1.0.0")))
+    assert(addr.prev(ip("10.1.0.0")) == Some(ip("10.0.255.255")))
+    assert(addr.next(ip("::ffff:ffff:ffff:ffff")) == Some(ip("0:0:0:1::")))
+    assert(addr.prev(ip("0:0:0:1::")) == Some(ip("::ffff:ffff:ffff:ffff")))
+    let ordered = [
+        "0.0.0.0",
+        "11.1.1.12",
+        "255.255.255.255",
+        "::",
+        "::1",
+        "::2",
+        "::ffff:11.1.1.12",
+        "1::",
+    ]
+    for i in 0u64 .. 8 {
+        for j in 0u64 .. 8 {
+            assert(addr.compare(ip(ordered[i]), ip(ordered[j])) == order.compare(i, j))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn special_destinations_and_mapped_equivalents() -> Result[(), ()] {
+    for s in [
+        "0.0.0.0",
+        "0.255.255.255",
+        "10.0.0.0",
+        "10.255.255.255",
+        "100.64.0.0",
+        "100.127.255.255",
+        "127.0.0.1",
+        "127.255.255.255",
+        "169.254.169.254",
+        "172.16.0.0",
+        "172.31.255.255",
+        "192.0.0.8",
+        "192.0.0.170",
+        "192.0.2.1",
+        "192.88.99.2",
+        "192.168.255.255",
+        "198.18.0.1",
+        "198.19.255.255",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "239.255.255.255",
+        "240.0.0.0",
+        "255.255.255.255",
+    ] {
+        let a = ip(s)
+        let m = ip("::ffff:\(s)")
+        assert(addr.unmap(m) == a && m != a)
+        if classify.is_global_unicast(a) || classify.is_global_unicast(m) {
+            fail("public \(s)")
+        }
+        assert(classify.is_loopback(m) == classify.is_loopback(a))
+        assert(classify.is_private(m) == classify.is_private(a))
+        assert(classify.is_link_local_unicast(m) == classify.is_link_local_unicast(a))
+        assert(classify.is_shared_cgnat(m) == classify.is_shared_cgnat(a))
+        assert(classify.is_unspecified(m) == classify.is_unspecified(a))
+        assert(classify.is_multicast(m) == classify.is_multicast(a))
+        assert(classify.is_documentation(m) == classify.is_documentation(a))
+    }
+    assert(classify.is_loopback(ip("::FFFF:7F00:1")) && classify.is_loopback(ip("::1")))
+    assert(classify.is_private(ip("172.31.255.255")) && classify.is_private(ip("fdff::1")))
+    assert(
+        classify.is_link_local_unicast(ip("::ffff:a9fe:a9fe"))
+            && classify.is_link_local_unicast(ip("febf::")),
+    )
+    assert(classify.is_shared_cgnat(ip("100.64.0.0")) && !classify.is_private(ip("100.64.0.0")))
+    assert(classify.is_unspecified(ip("::")) && classify.is_unspecified(ip("0.0.0.0")))
+    assert(classify.is_multicast(ip("ff02::1")) && classify.is_multicast(ip("224.0.0.1")))
+    for s in ["192.0.2.1", "198.51.100.1", "203.0.113.1", "2001:db8::", "3fff:fff::"] {
+        assert(classify.is_documentation(ip(s)))
+    }
+    Ok(())
+}
+
+@test
+fn public_unicast_policy_boundaries() -> Result[(), ()] {
+    for s in [
+        "::",
+        "::1",
+        "::127.0.0.1",
+        "64:ff9b::a00:1",
+        "64:ff9b:1::",
+        "100::",
+        "100:0:0:1::",
+        "2001::1",
+        "2001:1::4",
+        "2001:2::1",
+        "2001:10::",
+        "2001:1ff::",
+        "2001:db8::1",
+        "2002::1",
+        "3fff:fff::",
+        "5f00::",
+        "fc00::",
+        "fdff::",
+        "fe80::",
+        "fec0::",
+        "ff00::",
+        "::ffff:7f00:1",
+    ] {
+        if classify.is_global_unicast(ip(s)) {
+            fail("public \(s)")
+        }
+    }
+    for s in [
+        "1.1.1.1",
+        "8.8.8.8",
+        "::ffff:8.8.8.8",
+        "100.63.255.255",
+        "100.128.0.0",
+        "172.15.255.255",
+        "172.32.0.0",
+        "192.0.0.9",
+        "192.0.0.10",
+        "198.20.0.0",
+        "2001:1::1",
+        "2001:3::",
+        "2001:4:112::",
+        "2001:20::",
+        "2001:30::",
+        "2001:200::",
+        "2001:4860:4860::8888",
+        "3fff:1000::",
+    ] {
+        if !classify.is_global_unicast(ip(s)) {
+            fail("not public \(s)")
+        }
+    }
+    Ok(())
+}
+
+fn bounds(s: String, first: String, last: String, mask: String, hosts: String) {
+    let p = net(s)
+    assert(prefix.network(p) == ip(first))
+    assert(prefix.broadcast(p) == ip(last))
+    assert(prefix.net_mask(p) == ip(mask))
+    assert(prefix.host_mask(p) == ip(hosts))
+    assert(prefix.contains(p, ip(first)) && prefix.contains(p, ip(last)))
+    if let Some(before) = addr.prev(ip(first)) {
+        assert(!prefix.contains(p, before))
+    }
+    if let Some(after) = addr.next(ip(last)) {
+        assert(!prefix.contains(p, after))
+    }
+    assert(prefix.is_canonical(prefix.masked(p)))
+    assert(prefix.address(prefix.masked(p)) == ip(first))
+}
+
+@test
+fn masks_and_inclusive_bounds() -> Result[(), ()] {
+    bounds("127.0.0.1/32", "127.0.0.1", "127.0.0.1", "255.255.255.255", "0.0.0.0")
+    bounds("192.0.2.48/28", "192.0.2.48", "192.0.2.63", "255.255.255.240", "0.0.0.15")
+    bounds("192.0.2.0/23", "192.0.2.0", "192.0.3.255", "255.255.254.0", "0.0.1.255")
+    bounds("10.4.3.2/8", "10.0.0.0", "10.255.255.255", "255.0.0.0", "0.255.255.255")
+    bounds("1.2.3.4/0", "0.0.0.0", "255.255.255.255", "0.0.0.0", "255.255.255.255")
+    let all = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+    bounds("::/0", "::", all, "::", all)
+    bounds("::1/128", "::1", "::1", all, "::")
+    bounds(
+        "::192.168.4.48/124",
+        "::192.168.4.48",
+        "::192.168.4.63",
+        "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fff0",
+        "::f",
+    )
+    bounds(
+        "2001:DB8:1234:5678:1::/64",
+        "2001:db8:1234:5678::",
+        "2001:db8:1234:5678:ffff:ffff:ffff:ffff",
+        "ffff:ffff:ffff:ffff::",
+        "::ffff:ffff:ffff:ffff",
+    )
+    bounds(
+        "2001:db8::1/65",
+        "2001:db8::",
+        "2001:db8::7fff:ffff:ffff:ffff",
+        "ffff:ffff:ffff:ffff:8000::",
+        "::7fff:ffff:ffff:ffff",
+    )
+    assert(!prefix.is_canonical(net("10.4.3.2/8")))
+    assert(prefix.format(net("10.4.3.2/8")) == "10.4.3.2/8")
+    Ok(())
+}
+
+@test
+fn invalid_cidr_syntax_and_lengths() -> Result[(), ()] {
+    for s in [
+        "",
+        "/",
+        "/24",
+        "192.168.0.0",
+        "1.257.1.1/24",
+        "1.1.1.0/q",
+        "1.1.1.0/-1",
+        "1.1.1.0/33",
+        "2001::/129",
+        "1.1.1.0%a/24",
+        "2001:db8::%a/32",
+        "1.1.1.0/+32",
+        "1.1.1.0/032",
+        "1.1.1.0/00",
+        "::/",
+        ":://1",
+        "::/1/1",
+        "::/ 1",
+        "::/1 ",
+        "::/18446744073709551616",
+    ] {
+        if let Ok(_) = prefix.parse(s) {
+            fail("accepted \(s)")
+        }
+    }
+    Ok(())
+}
+
+fn overlap(left: String, right: String, expected: bool) {
+    let a = net(left)
+    let b = net(right)
+    assert(prefix.overlaps(a, b) == expected && prefix.overlaps(b, a) == expected)
+}
+
+@test
+fn overlapping_networks_respect_families() -> Result[(), ()] {
+    overlap("::0/3", "0.0.0.0/3", false)
+    overlap("1.2.0.0/16", "1.2.0.0/16", true)
+    overlap("1.2.0.0/16", "1.2.3.0/24", true)
+    overlap("1.2.0.0/16", "1.2.3.0/32", true)
+    overlap("1.2.3.0/32", "5.5.5.5/0", true)
+    overlap("5::1/128", "5::0/8", true)
+    overlap("1::1/128", "2::2/128", false)
+    overlap("0100::0/8", "::1/128", false)
+    overlap("::ffff:1.2.0.0/112", "1.2.3.0/24", false)
+    assert(!prefix.contains(net("0.0.0.0/0"), ip("::ffff:1.2.3.4")))
+    Ok(())
+}
+
+@test
+fn lazy_subnets_cover_the_parent_exactly() -> Result[(), ()] {
+    let mut a = result.unwrap(prefix.subnets(net("10.0.0.24/24"), 26))
+    for s in ["10.0.0.0/26", "10.0.0.64/26", "10.0.0.128/26", "10.0.0.192/26"] {
+        assert(prefix.next_subnet(mut a) == Some(net(s)))
+    }
+    assert(prefix.next_subnet(mut a) == None)
+    let mut b = result.unwrap(prefix.subnets(net("fd00::/16"), 18))
+    for s in ["fd00::/18", "fd00:4000::/18", "fd00:8000::/18", "fd00:c000::/18"] {
+        assert(prefix.next_subnet(mut b) == Some(net(s)))
+    }
+    assert(prefix.next_subnet(mut b) == None)
+    let mut c = result.unwrap(prefix.subnets(net("::/0"), 128))
+    assert(prefix.next_subnet(mut c) == Some(net("::/128")))
+    assert(prefix.next_subnet(mut c) == Some(net("::1/128")))
+    let mut d = result.unwrap(prefix.subnets(net("255.255.255.255/32"), 32))
+    assert(prefix.next_subnet(mut d) == Some(net("255.255.255.255/32")))
+    assert(prefix.next_subnet(mut d) == None)
+    assert(prefix.supernet(net("0.0.0.0/0")) == None)
+    assert(prefix.supernet(net("::/0")) == None)
+    assert(prefix.supernet(net("192.168.1.2/24")) == Some(net("192.168.0.0/23")))
+    if let Ok(_) = prefix.subnets(net("10.0.0.0/24"), 23) {
+        fail("shorter prefix")
+    }
+    if let Ok(_) = prefix.subnets(net("::/0"), 129) {
+        fail("oversize prefix")
+    }
+    Ok(())
+}

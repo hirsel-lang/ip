@@ -1,0 +1,185 @@
+@test
+fn default_routes_replacement_and_pruning() -> Result[(), ()] {
+    let mut t: trie.PrefixTrie[String] = trie.new()
+    assert(!option.is_some(trie.longest_prefix_match(t, ip("::1"))))
+    assert(trie.insert(mut t, net("1.2.3.4/0"), "v4") == None)
+    assert(trie.insert(mut t, net("::/0"), "v6") == None)
+    assert(trie.insert(mut t, net("10.2.3.4/8"), "private") == None)
+    assert(trie.insert(mut t, net("10.2.3.4/32"), "host") == None)
+    assert(trie.insert(mut t, net("10.0.0.0/8"), "replaced") == Some("private"))
+    assert(trie.len(t) == 4)
+    assert(option.unwrap(trie.exact_match(t, net("10.99.0.0/8"))) == "replaced")
+    assert(!option.is_some(trie.exact_match(t, net("10.2.0.0/16"))))
+    assert(option.unwrap(trie.longest_prefix_match(t, ip("10.2.3.5"))) == "replaced")
+    assert(option.unwrap(trie.longest_prefix_match(t, ip("::ffff:10.2.3.4"))) == "v6")
+    assert(trie.remove(mut t, net("10.0.0.0/8")) == Some("replaced"))
+    assert(trie.remove(mut t, net("10.0.0.0/8")) == None)
+    assert(option.unwrap(trie.longest_prefix_match(t, ip("10.2.3.4"))) == "host")
+    assert(trie.remove(mut t, net("10.2.3.4/32")) == Some("host"))
+    assert(option.unwrap(trie.longest_prefix_match(t, ip("10.2.3.4"))) == "v4")
+    assert(trie.remove(mut t, net("::/0")) == Some("v6"))
+    assert(!option.is_some(trie.longest_prefix_match(t, ip("::1"))))
+    assert(trie.insert(mut t, net("2001:db8::1/128"), "one") == None)
+    assert(trie.insert(mut t, net("2001:db8::/128"), "zero") == None)
+    assert(trie.remove(mut t, net("2001:db8::1/128")) == Some("one"))
+    assert(option.unwrap(trie.longest_prefix_match(t, ip("2001:db8::"))) == "zero")
+    assert(!option.is_some(trie.longest_prefix_match(t, ip("2001:db8::1"))))
+    assert(trie.len(t) == 2)
+    Ok(())
+}
+
+fn draw(mut seed: u64) -> u64 {
+    seed = int.wrapping_add(int.wrapping_mul(seed, 6364136223846793005u64), 1442695040888963407u64)
+    seed
+}
+
+fn sample(mut seed: u64, ipv6: bool) -> addr.IpAddr {
+    let a = draw(mut seed)
+    if ipv6 {
+        addr.v6(a, draw(mut seed))
+    } else {
+        addr.v4(int.narrow(a >> 32))
+    }
+}
+
+type Route {
+    p: prefix.Prefix,
+    value: u64
+}
+
+fn verify(t: trie.PrefixTrie[u64], routes: List[Route], a: addr.IpAddr) {
+    let mut expected: Option[u64] = None
+    let mut bits = 0u64
+    for route in routes {
+        if prefix.length(route.p) >= bits && prefix.contains(route.p, a) {
+            expected = Some(route.value)
+            bits = prefix.length(route.p)
+        }
+    }
+    if option.copied(trie.longest_prefix_match(t, a)) != expected {
+        fail("wrong route for \(addr.format(a))")
+    }
+}
+
+@test
+fn radix_matches_linear_scan_during_insert_and_delete() -> Result[(), ()] {
+    let mut t: trie.PrefixTrie[u64] = trie.new()
+    let mut routes: List[Route] = list.new()
+    let mut seed = 0x7f4a7c151062bea5u64
+    for i in 0u64 .. 256 {
+        let a = sample(mut seed, i % 2 == 0)
+        let bits = draw(mut seed) % (addr.width(a) + 1)
+        let p = result.unwrap(prefix.new(a, bits))
+        let key = prefix.masked(p)
+        let mut previous: Option[u64] = None
+        for j in 0u64 .. list.len(routes) {
+            if routes[j].p == key {
+                previous = Some(routes[j].value)
+                routes[j].value = i
+                break
+            }
+        }
+        if previous == None {
+            list.push(mut routes, Route(p: take key, value: i))
+        }
+        assert(trie.insert(mut t, p, i) == previous)
+        assert(trie.len(t) == list.len(routes))
+        verify(t, routes, a)
+        verify(t, routes, sample(mut seed, i % 2 == 1))
+    }
+    for route in routes {
+        assert(option.copied(trie.exact_match(t, route.p)) == Some(route.value))
+        verify(t, routes, prefix.network(route.p))
+        verify(t, routes, prefix.broadcast(route.p))
+    }
+    while list.len(routes) > 0 {
+        let j = draw(mut seed) % list.len(routes)
+        let removed = list.swap_remove(mut routes, j)
+        assert(trie.remove(mut t, removed.p) == Some(removed.value))
+        assert(trie.len(t) == list.len(routes))
+        verify(t, routes, prefix.address(removed.p))
+        verify(t, routes, sample(mut seed, j % 2 == 1))
+    }
+    Ok(())
+}
+
+@test
+fn duplicate_overlapping_and_adjacent_prefixes_coalesce() -> Result[(), ()] {
+    let mut s = trie.new_set()
+    for item in [
+        "10.0.0.0/24",
+        "10.0.1.0/24",
+        "10.0.1.1/24",
+        "10.0.1.2/24",
+        "10.0.2.0/24",
+        "10.1.0.0/24",
+        "10.1.1.0/24",
+        "192.168.0.0/24",
+        "192.168.1.0/24",
+        "192.168.2.0/24",
+        "192.168.3.0/24",
+        "fd00::/32",
+        "fd00:1::/32",
+        "fd00:2::/32",
+    ] {
+        trie.add_prefix(mut s, net(item))
+    }
+    let got = trie.prefixes(s)
+    let expected = [
+        "10.0.0.0/23",
+        "10.0.2.0/24",
+        "10.1.0.0/23",
+        "192.168.0.0/22",
+        "fd00::/31",
+        "fd00:2::/32",
+    ]
+    assert(list.len(got) == 6)
+    for i in 0u64 .. 6 {
+        assert(got[i] == net(expected[i]))
+    }
+    assert(trie.contains(s, ip("10.0.2.255")) && !trie.contains(s, ip("10.0.3.0")))
+    assert(!trie.contains(s, ip("::ffff:10.0.2.255")))
+    Ok(())
+}
+
+@test
+fn unions_preserve_gaps_and_cover_maximum_addresses() -> Result[(), ()] {
+    let mut left = trie.new_set()
+    let mut right = trie.new_set()
+    assert(!trie.add_range(mut left, ip("::"), ip("1.1.1.1")))
+    assert(!trie.add_range(mut left, ip("1.1.1.1"), ip("::")))
+    assert(!trie.add_range(mut left, ip("::2"), ip("::1")))
+    assert(list.len(trie.prefixes(left)) == 0)
+    assert(trie.add_range(mut left, ip("10.0.0.8"), ip("10.0.0.14")))
+    assert(trie.add_range(mut left, ip("10.0.0.1"), ip("10.0.0.4")))
+    assert(trie.add_range(mut right, ip("10.0.0.4"), ip("10.0.0.7")))
+    let joined = trie.union(left, right)
+    assert(!trie.contains(left, ip("10.0.0.6")))
+    let got = trie.prefixes(joined)
+    let expected = [
+        "10.0.0.1/32",
+        "10.0.0.2/31",
+        "10.0.0.4/30",
+        "10.0.0.8/30",
+        "10.0.0.12/31",
+        "10.0.0.14/32",
+    ]
+    assert(list.len(got) == 6)
+    for i in 0u64 .. 6 {
+        assert(got[i] == net(expected[i]))
+    }
+    for i in 0u32 .. 256 {
+        assert(trie.contains(joined, addr.v4(0x0a000000 + i)) == (i >= 1 && i <= 14))
+    }
+    let mut high = trie.new_set()
+    trie.add_prefix(mut high, net("255.255.255.254/32"))
+    trie.add_prefix(mut high, net("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128"))
+    assert(!trie.contains(high, ip("255.255.255.255")))
+    assert(trie.prefixes(high)[1] == net("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128"))
+    for s in ["8000::/1", "128.0.0.0/1", "0.0.0.0/1", "::/1"] {
+        trie.add_prefix(mut high, net(s))
+    }
+    let both = trie.prefixes(high)
+    assert(list.len(both) == 2 && both[0] == net("0.0.0.0/0") && both[1] == net("::/0"))
+    Ok(())
+}

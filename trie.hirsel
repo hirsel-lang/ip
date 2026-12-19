@@ -1,0 +1,164 @@
+//! Binary radix routing. Each edge consumes one address bit, most significant first.
+
+type Node[V]: shareable + send {
+    parent: u64,
+    zero: u64,
+    one: u64,
+    value: Option[V],
+}
+
+/// Slots 0 and 1 are permanent roots. No edge targets a root, so 0 also
+/// denotes an absent child. Vacant slots link through their parent field.
+pub opaque type PrefixTrie[V]: shareable + send {
+    nodes: List[Node[V]],
+    free: u64,
+    count: u64,
+}
+
+fn empty[V](parent: u64) -> Node[V] {
+    Node(parent, zero: 0, one: 0, value: None)
+}
+
+pub fn new[V]() -> PrefixTrie[V] {
+    let mut nodes: List[Node[V]] = list.new()
+    list.push(mut nodes, empty(0))
+    list.push(mut nodes, empty(0))
+    PrefixTrie(nodes: take nodes, free: 0, count: 0)
+}
+
+/// Number of distinct routes, including default routes.
+pub fn len[V](t: PrefixTrie[V]) -> u64 {
+    t.count
+}
+
+fn root(ip: addr.IpAddr) -> u64 {
+    match ip {
+        V4(_) => 0,
+        V6(_) => 1
+    }
+}
+
+fn bit(ip: addr.IpAddr, depth: u64) -> bool {
+    match ip {
+        V4(a) => (a.bits >> int.narrow(31 - depth)) & 1 != 0,
+        V6(a) => if depth < 64 {
+            (a.hi >> (63 - depth)) & 1 != 0
+        } else {
+            (a.lo >> (127 - depth)) & 1 != 0
+        },
+    }
+}
+
+fn child[V](node: Node[V], right: bool) -> u64 {
+    if right {
+        node.one
+    } else {
+        node.zero
+    }
+}
+
+fn allocate[V](mut t: PrefixTrie[V], parent: u64) -> u64 {
+    if t.free == 0 {
+        let i = list.len(t.nodes)
+        list.push(mut t.nodes, empty(parent))
+        return i
+    }
+    let i = t.free
+    t.free = t.nodes[i].parent
+    t.nodes[i].parent = parent
+    i
+}
+
+/// Insert or replace a route, returning its former value. Host bits are ignored.
+pub fn insert[V](mut t: PrefixTrie[V], p: prefix.Prefix, take value: V) -> Option[V] {
+    let ip = prefix.address(p)
+    let mut i = root(ip)
+    for depth in 0u64 .. prefix.length(p) {
+        let right = bit(ip, depth)
+        let mut j = child(t.nodes[i], right)
+        if j == 0 {
+            j = allocate(mut t, i)
+            if right {
+                t.nodes[i].one = j
+            } else {
+                t.nodes[i].zero = j
+            }
+        }
+        i = j
+    }
+    let old = replace(mut t.nodes[i].value, Some(take value))
+    if !option.is_some(old) {
+        t.count += 1
+    }
+    take old
+}
+
+fn locate[V](t: PrefixTrie[V], p: prefix.Prefix) -> Option[u64] {
+    let ip = prefix.address(p)
+    let mut i = root(ip)
+    for depth in 0u64 .. prefix.length(p) {
+        i = child(t.nodes[i], bit(ip, depth))
+        if i == 0 {
+            return None
+        }
+    }
+    Some(i)
+}
+
+/// Borrow the value of this network only.
+pub fn exact_match[V](t: PrefixTrie[V], p: prefix.Prefix) -> Option[View[V]] in t {
+    let Some(i) = locate(t, p) else {
+        return None
+    }
+    match t.nodes[i].value {
+        Some(v) => Some(v),
+        None => None
+    }
+}
+
+/// Borrow the most specific covering route, including a possible /0.
+pub fn longest_prefix_match[V](t: PrefixTrie[V], ip: addr.IpAddr) -> Option[View[V]] in t {
+    let mut i = root(ip)
+    let mut best = i
+    for depth in 0u64 .. addr.width(ip) {
+        i = child(t.nodes[i], bit(ip, depth))
+        if i == 0 {
+            break
+        }
+        if option.is_some(t.nodes[i].value) {
+            best = i
+        }
+    }
+    match t.nodes[best].value {
+        Some(v) => Some(v),
+        None => None
+    }
+}
+
+/// Remove this network only. Descendants stay reachable.
+pub fn remove[V](mut t: PrefixTrie[V], p: prefix.Prefix) -> Option[V] {
+    let Some(slot) = locate(t, p) else {
+        return None
+    }
+    let old = replace(mut t.nodes[slot].value, None)
+    if !option.is_some(old) {
+        return None
+    }
+    t.count -= 1
+    let mut i = slot
+    while i > 1
+        && t.nodes[i].zero == 0
+        && t.nodes[i].one == 0
+        && !option.is_some(t.nodes[i].value) {
+        let parent = t.nodes[i].parent
+        if t.nodes[parent].zero == i {
+            t.nodes[parent].zero = 0
+        } else {
+            t.nodes[parent].one = 0
+        }
+        t.nodes[i].parent = t.free
+        t.free = i
+        i = parent
+    }
+    take old
+}

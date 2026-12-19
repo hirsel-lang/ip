@@ -1,0 +1,112 @@
+//! IP sets are sorted, disjoint inclusive intervals, never adjacent within a family.
+
+type Span: shareable + send {
+    first: addr.IpAddr,
+    last: addr.IpAddr
+}
+
+pub opaque type IpSet: shareable + send {
+    spans: List[Span]
+}
+
+pub fn new_set() -> IpSet {
+    IpSet(spans: list.new())
+}
+
+fn append_span(mut out: IpSet, span: Span) {
+    let n = list.len(out.spans)
+    if n > 0 {
+        let previous = out.spans[n - 1].last
+        if addr.compare(previous, span.first) != Less
+            || addr.next(previous) == Some(clone(span.first)) {
+            if addr.compare(previous, span.last) == Less {
+                out.spans[n - 1].last = clone(span.last)
+            }
+            return
+        }
+    }
+    list.push(mut out.spans, clone(span))
+}
+
+/// Merge in linear time in the number of input intervals.
+pub fn union(a: IpSet, b: IpSet) -> IpSet {
+    let mut out = new_set()
+    let mut i = 0u64
+    let mut j = 0u64
+    while i < list.len(a.spans) || j < list.len(b.spans) {
+        if j == list.len(b.spans)
+            || (
+                i < list.len(a.spans) && addr.compare(a.spans[i].first, b.spans[j].first) != Greater
+            ) {
+            append_span(mut out, a.spans[i])
+            i += 1
+        } else {
+            append_span(mut out, b.spans[j])
+            j += 1
+        }
+    }
+    take out
+}
+
+/// Add an inclusive range. Reversed or mixed-family bounds leave the set unchanged.
+pub fn add_range(mut s: IpSet, first: addr.IpAddr, last: addr.IpAddr) -> bool {
+    if addr.width(first) != addr.width(last) || addr.compare(first, last) == Greater {
+        return false
+    }
+    let span = Span(first: clone(first), last: clone(last))
+    let n = list.len(s.spans)
+    if n == 0 || addr.compare(s.spans[n - 1].first, first) != Greater {
+        append_span(mut s, span)
+    } else {
+        let mut single = new_set()
+        list.push(mut single.spans, take span)
+        let mut merged = union(s, single)
+        s.spans = replace(mut merged.spans, list.new())
+    }
+    true
+}
+
+pub fn add_prefix(mut s: IpSet, p: prefix.Prefix) {
+    let _ = add_range(mut s, prefix.network(p), prefix.broadcast(p))
+}
+
+/// Binary search by inclusive upper bound.
+pub fn contains(s: IpSet, ip: addr.IpAddr) -> bool {
+    let mut lo = 0u64
+    let mut hi = list.len(s.spans)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if addr.compare(s.spans[mid].last, ip) == Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo < list.len(s.spans) && addr.compare(s.spans[lo].first, ip) != Greater
+}
+
+/// Emit the unique minimal cover in network order. The largest aligned
+/// block starting at the first uncovered address cannot straddle a gap.
+pub fn prefixes(s: IpSet) -> List[prefix.Prefix] {
+    let mut out: List[prefix.Prefix] = list.new()
+    for span in s.spans {
+        let mut first = clone(span.first)
+        while true {
+            let mut p = result.unwrap(prefix.new(first, addr.width(first)))
+            while let Some(parent) = prefix.supernet(p) {
+                if prefix.network(parent) != first
+                    || addr.compare(prefix.broadcast(parent), span.last) == Greater {
+                    break
+                }
+                p = clone(parent)
+            }
+            let end = prefix.broadcast(p)
+            list.push(mut out, take p)
+            if end == span.last {
+                break
+            }
+            first = option.unwrap(addr.next(end))
+        }
+    }
+    take out
+}

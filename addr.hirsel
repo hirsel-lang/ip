@@ -1,0 +1,263 @@
+//! Numeric IP literals in network order. No name resolution or interface zones.
+
+pub type Ipv4: key + send {
+    bits: u32
+}
+
+pub type Ipv6: key + send {
+    hi: u64,
+    lo: u64
+}
+
+pub type IpAddr: key + send = V4(Ipv4) | V6(Ipv6)
+
+pub type AddrPort: key + send {
+    ip: IpAddr,
+    port: u16
+}
+
+pub type Error: key = InvalidAddress | InvalidPort
+
+pub fn v4(bits: u32) -> IpAddr {
+    V4(Ipv4(bits))
+}
+
+pub fn v6(hi: u64, lo: u64) -> IpAddr {
+    V6(Ipv6(hi, lo))
+}
+
+pub fn width(ip: IpAddr) -> u64 {
+    match ip {
+        V4(_) => 32,
+        V6(_) => 128
+    }
+}
+
+/// Only the IPv4-mapped prefix ::ffff:0:0/96 collapses to IPv4.
+pub fn unmap(ip: IpAddr) -> IpAddr {
+    if let V6(a) = ip {
+        if a.hi == 0 && a.lo >> 32 == 0xffff {
+            return v4(int.narrow(a.lo & 0xffffffff))
+        }
+    }
+    clone(ip)
+}
+
+/// Numeric order within each family, with all IPv4 before IPv6.
+pub fn compare(a: IpAddr, b: IpAddr) -> Order {
+    match a {
+        V4(x) => match b {
+            V4(y) => order.compare(x.bits, y.bits),
+            V6(_) => Less,
+        },
+        V6(x) => match b {
+            V4(_) => Greater,
+            V6(y) => if x.hi == y.hi {
+                order.compare(x.lo, y.lo)
+            } else {
+                order.compare(x.hi, y.hi)
+            },
+        },
+    }
+}
+
+pub fn next(ip: IpAddr) -> Option[IpAddr] {
+    match ip {
+        V4(a) => if a.bits == 0xffffffff {
+            None
+        } else {
+            Some(v4(a.bits + 1))
+        },
+        V6(a) => if a.lo < 0xffffffffffffffff {
+            Some(v6(a.hi, a.lo + 1))
+        } else if a.hi < 0xffffffffffffffff {
+            Some(v6(a.hi + 1, 0))
+        } else {
+            None
+        },
+    }
+}
+
+pub fn prev(ip: IpAddr) -> Option[IpAddr] {
+    match ip {
+        V4(a) => if a.bits == 0 {
+            None
+        } else {
+            Some(v4(a.bits - 1))
+        },
+        V6(a) => if a.lo > 0 {
+            Some(v6(a.hi, a.lo - 1))
+        } else if a.hi > 0 {
+            Some(v6(a.hi - 1, 0xffffffffffffffff))
+        } else {
+            None
+        },
+    }
+}
+
+pub fn parse_v4(s: String) -> Result[Ipv4, Error] {
+    let mut bits = 0u32
+    let mut at = 0u64
+    for _ in 0u64 .. 4 {
+        let Some((part, end)) = string.next_split(s, at, ".") else {
+            return Error(InvalidAddress)
+        }
+        if string.byte_len(part) > 1 && string.starts_with(part, "0") {
+            return Error(InvalidAddress)
+        }
+        let Ok(n) = int.parse_uint(part, 10) else {
+            return Error(InvalidAddress)
+        }
+        if n > 255 {
+            return Error(InvalidAddress)
+        }
+        bits = (bits << 8) | int.narrow(n)
+        at = end
+    }
+    if at <= string.byte_len(s) {
+        return Error(InvalidAddress)
+    }
+    Ok(Ipv4(bits))
+}
+
+// Parse one side of ::. A dotted tail consumes two groups and must end the address.
+fn groups(s: String, tail: bool, mut words: Inline[u64, 8]) -> Result[u64, Error] {
+    if s == "" {
+        return Ok(0)
+    }
+    let mut at = 0u64
+    let mut count = 0u64
+    while let Some((part, end)) = string.next_split(s, at, ":") {
+        if count == 8 {
+            return Error(InvalidAddress)
+        }
+        if tail && count <= 6 && end > string.byte_len(s) && string.contains(part, ".") {
+            let a = parse_v4(part)?
+            words[count] = int.widen(a.bits >> 16)
+            words[count + 1] = int.widen(a.bits & 65535)
+            return Ok(count + 2)
+        }
+        if string.byte_len(part) > 4 {
+            return Error(InvalidAddress)
+        }
+        let Ok(n) = int.parse_uint(part, 16) else {
+            return Error(InvalidAddress)
+        }
+        words[count] = n
+        count += 1
+        at = end
+    }
+    Ok(count)
+}
+
+pub fn parse_v6(s: String) -> Result[Ipv6, Error] {
+    let mut words: Inline[u64, 8] = [0; 8]
+    if let Some((head, tail)) = string.split_once(s, "::") {
+        let n = groups(head, false, mut words)?
+        let mut suffix: Inline[u64, 8] = [0; 8]
+        let m = groups(tail, true, mut suffix)?
+        if n + m >= 8 {
+            return Error(InvalidAddress)
+        }
+        for i in 0u64 .. m {
+            words[8 - m + i] = suffix[i]
+        }
+    } else if groups(s, true, mut words)? != 8 {
+        return Error(InvalidAddress)
+    }
+    let mut hi = 0u64
+    let mut lo = 0u64
+    for i in 0u64 .. 4 {
+        hi = (hi << 16) | words[i]
+        lo = (lo << 16) | words[i + 4]
+    }
+    Ok(Ipv6(hi, lo))
+}
+
+pub fn parse(s: String) -> Result[IpAddr, Error] {
+    if string.contains(s, ":") {
+        Ok(V6(parse_v6(s)?))
+    } else {
+        Ok(V4(parse_v4(s)?))
+    }
+}
+
+fn dotted(n: u32) -> String {
+    "\(n >> 24).\((n >> 16) & 255).\((n >> 8) & 255).\(n & 255)"
+}
+
+/// RFC 5952, with dotted decimal for mapped addresses and leftmost ties.
+pub fn format(ip: IpAddr) -> String {
+    match ip {
+        V4(a) => dotted(a.bits),
+        V6(a) => if let V4(mapped) = unmap(ip) {
+            "::ffff:\(dotted(mapped.bits))"
+        } else {
+            hex_words(a)
+        },
+    }
+}
+
+fn hex_words(a: Ipv6) -> String {
+    let mut words: Inline[u64, 8] = [0; 8]
+    let mut start = 8u64
+    let mut best = 1u64
+    let mut run = 0u64
+    for i in 0u64 .. 8 {
+        let half = if i < 4 {
+            a.hi
+        } else {
+            a.lo
+        }
+        words[i] = (half >> (48 - (i % 4) * 16)) & 65535
+        if words[i] == 0 {
+            run += 1
+            if run > best {
+                start = i + 1 - run
+                best = run
+            }
+        } else {
+            run = 0
+        }
+    }
+    let mut out = ""
+    let mut i = 0u64
+    while i < 8 {
+        if i == start {
+            string.push(mut out, "::")
+            i += best
+        } else {
+            if i != 0 && i != start + best {
+                string.push(mut out, ":")
+            }
+            string.push_uint(mut out, words[i], 16, 0, '0')
+            i += 1
+        }
+    }
+    take out
+}
+
+pub fn parse_addr_port(s: String) -> Result[AddrPort, Error] {
+    let Some((host, field)) = string.rsplit_once(s, ":") else {
+        return Error(InvalidPort)
+    }
+    let Ok(n) = int.parse_uint(field, 10) else {
+        return Error(InvalidPort)
+    }
+    if n > 65535 {
+        return Error(InvalidPort)
+    }
+    let ip: IpAddr = if string.starts_with(host, "[") && string.ends_with(host, "]") {
+        V6(parse_v6(string.slice(host, 1, string.byte_len(host) - 1))?)
+    } else {
+        V4(parse_v4(host)?)
+    }
+    Ok(AddrPort(ip: take ip, port: int.narrow(n)))
+}
+
+pub fn format_addr_port(ap: AddrPort) -> String {
+    match ap.ip {
+        V4(_) => "\(format(ap.ip)):\(ap.port)",
+        V6(_) => "[\(format(ap.ip))]:\(ap.port)",
+    }
+}
