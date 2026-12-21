@@ -434,3 +434,56 @@ fn lazy_subnets_cover_the_parent_exactly() -> Result[(), ()] {
     }
     Ok(())
 }
+
+@test
+fn netip_prefix_membership() -> Result[(), ()] {
+    let cases: List[
+        (String, String, u64, List[String], List[String]),
+    ] = [
+        (
+            "192.168.0.0/24",
+            "192.168.0.0",
+            24u64,
+            ["192.168.0.1", "192.168.0.55"],
+            ["192.168.1.1", "1.1.1.1"],
+        ),
+        ("192.168.1.1/32", "192.168.1.1", 32, ["192.168.1.1"], ["192.168.1.2"]),
+        (
+            "100.64.0.0/10",
+            "100.64.0.0",
+            10,
+            [
+                "100.64.0.0",
+                "100.64.0.1",
+                "100.81.251.94",
+                "100.100.100.100",
+                "100.127.255.254",
+                "100.127.255.255",
+            ],
+            ["100.63.255.255", "100.128.0.0"],
+        ),
+        (
+            "2001:db8::/96",
+            "2001:db8::",
+            96,
+            ["2001:db8::aaaa:bbbb", "2001:db8::1"],
+            ["2001:db8::1:aaaa:bbbb", "2001:db9::"],
+        ),
+        ("0.0.0.0/0", "0.0.0.0", 0, ["192.168.0.1", "1.1.1.1"], ["2001:db8::1"]),
+        ("::/0", "::", 0, ["::1", "2001:db8::1"], ["192.0.2.1"]),
+        ("2000::/3", "2000::", 3, ["2001:db8::1"], ["fe80::1"]),
+    ]
+    for (cidr, base, bits, inside, outside) in cases {
+        let p = net(cidr)
+        assert(
+            prefix.address(p) == ip(base) && prefix.length(p) == bits && prefix.format(p) == cidr,
+        )
+        for a in inside {
+            assert(prefix.contains(p, ip(a)))
+        }
+        for a in outside {
+            assert(!prefix.contains(p, ip(a)))
+        }
+    }
+    Ok(())
+}

@@ -4,6 +4,8 @@ The implementation is original Hirsel. Test cases adapt examples and vectors fro
 
 ## [Go net/netip](https://github.com/golang/go/blob/203c30e5a71d9c7be4c271af79364a1120c6c541/src/net/netip/netip_test.go)
 
+TestPrefix uses the CIDR as its case ID. The zero-value Addr sentinel has no representation in IpAddr.
+
 Copyright 2020 The Go Authors. All rights reserved.
 
 Copyright 2009 The Go Authors.
