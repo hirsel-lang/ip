@@ -2,9 +2,9 @@ name: Package laws
 
 on:
   pull_request:
+    branches: [main]
   push:
     branches: [main]
-    tags: ['v*']
   schedule:
     - cron: '27 1 * * *'
   workflow_dispatch:
@@ -18,4 +18,13 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bc18c7becac5a04de9eb28b0ba5f44f36de7d43b
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
+    with:
+      required: |-
+        hirsel.ai/ip@1/laws/netip_prefix_membership
+      floors: '{".":16}'
+      corpus: |-
+        . --exact hirsel.ai/ip@1/laws/netip_prefix_membership
+      corpus-required: |-
+        hirsel.ai/ip@1/laws/netip_prefix_membership
+      corpus-floors: '{". --exact hirsel.ai/ip@1/laws/netip_prefix_membership":1}'
