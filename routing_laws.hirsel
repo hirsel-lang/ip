@@ -142,6 +142,51 @@ fn duplicate_overlapping_and_adjacent_prefixes_coalesce() -> Result[(), ()] {
     Ok(())
 }
 
+// Every order of arrival must give the set a table of single addresses gives.
+@test
+fn ranges_in_any_order_match_an_address_table() -> Result[(), ()] {
+    let mut seed = 0x2545f4914f6cdd1du64
+    for round in 0u64 .. 40 {
+        let mut s = trie.new_set()
+        let mut present = std.list.filled(512, false)
+        for _ in 0u64 .. 40 {
+            let six = draw(mut seed) % 2
+            let first = draw(mut seed) % 256
+            let last = order.min(255, first + draw(mut seed) % (1 + round))
+            assert(trie.add_range(mut s, slot(six * 256 + first), slot(six * 256 + last)))
+            for i in first .. last + 1 {
+                present[six * 256 + i] = true
+            }
+            for i in 0u64 .. 512 {
+                assert(trie.contains(s, slot(i)) == present[i])
+            }
+        }
+        let cover = trie.prefixes(s)
+        let mut single: List[prefix.Prefix] = list.new()
+        for i in 0u64 .. 512 {
+            if present[i] {
+                let a = slot(i)
+                list.push(mut single, result.unwrap(prefix.new(a, addr.width(a))))
+            }
+        }
+        assert(trie.prefixes(trie.from_prefixes(single)) == cover)
+        for i in 0u64 .. list.len(single) {
+            let j = i + draw(mut seed) % (list.len(single) - i)
+            list.swap(mut single, i, j)
+        }
+        assert(trie.prefixes(trie.from_prefixes(single)) == cover)
+    }
+    Ok(())
+}
+
+// The last 256 IPv4 addresses, then the first 256 IPv6 addresses.
+fn slot(i: u64) -> addr.IpAddr {
+    if i < 256 {
+        return addr.v4(int.truncate(0xffffff00 + i))
+    }
+    addr.v6(0, i - 256)
+}
+
 @test
 fn unions_preserve_gaps_and_cover_maximum_addresses() -> Result[(), ()] {
     let mut left = trie.new_set()

@@ -88,4 +88,6 @@ prunes unused branches and recycles their slots. `len` counts stored routes.
 and overlapping intervals. Range bounds are inclusive. Reversed or mixed-family
 bounds return false without changing the set. `contains` uses binary search,
 `union` merges two sets in linear time, and `prefixes` yields a sorted minimal
-CIDR cover. Adding ranges in ascending order avoids rebuilding earlier intervals.
+CIDR cover. An insertion finds its place by binary search and shifts the later
+intervals. `from_prefixes` loads a large list of networks in any order in
+O(n log n) time.

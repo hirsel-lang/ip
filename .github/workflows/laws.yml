@@ -21,8 +21,24 @@ jobs:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bf44d0a19ff846c0a2dfbd813923d78e57371560
     with:
       required: |-
+        hirsel.ai/ip@1/laws/address_arithmetic_carries_without_wrapping_families
+        hirsel.ai/ip@1/laws/canonical_ipv6_and_mixed_literals
+        hirsel.ai/ip@1/laws/default_routes_replacement_and_pruning
+        hirsel.ai/ip@1/laws/double_colon_must_omit_a_group_at_every_position
+        hirsel.ai/ip@1/laws/duplicate_overlapping_and_adjacent_prefixes_coalesce
+        hirsel.ai/ip@1/laws/invalid_cidr_syntax_and_lengths
+        hirsel.ai/ip@1/laws/lazy_subnets_cover_the_parent_exactly
+        hirsel.ai/ip@1/laws/malformed_or_ambiguous_literals_are_rejected
+        hirsel.ai/ip@1/laws/masks_and_inclusive_bounds
         hirsel.ai/ip@1/laws/netip_prefix_membership
-      floors: '{".":16}'
+        hirsel.ai/ip@1/laws/overlapping_networks_respect_families
+        hirsel.ai/ip@1/laws/ports_are_numeric_and_ipv6_requires_brackets
+        hirsel.ai/ip@1/laws/public_unicast_policy_boundaries
+        hirsel.ai/ip@1/laws/radix_matches_linear_scan_during_insert_and_delete
+        hirsel.ai/ip@1/laws/ranges_in_any_order_match_an_address_table
+        hirsel.ai/ip@1/laws/special_destinations_and_mapped_equivalents
+        hirsel.ai/ip@1/laws/unions_preserve_gaps_and_cover_maximum_addresses
+      floors: '{".":17}'
       corpus: |-
         . --exact hirsel.ai/ip@1/laws/netip_prefix_membership
       corpus-required: |-

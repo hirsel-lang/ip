@@ -48,22 +48,70 @@ pub fn union(a: IpSet, b: IpSet) -> IpSet {
     take out
 }
 
+fn touches(left: addr.IpAddr, right: addr.IpAddr) -> bool {
+    addr.compare(left, right) != Less || addr.next(left) == Some(clone(right))
+}
+
 /// Add an inclusive range. Reversed or mixed-family bounds leave the set unchanged.
+/// Finds its place in logarithmic time, then shifts the later intervals once.
+/// Use `from_prefixes` to load a large unsorted list.
 pub fn add_range(mut s: IpSet, first: addr.IpAddr, last: addr.IpAddr) -> bool {
     if addr.width(first) != addr.width(last) || addr.compare(first, last) == Greater {
         return false
     }
-    let span = Span(first: clone(first), last: clone(last))
     let n = list.len(s.spans)
-    if n == 0 || addr.compare(s.spans[n - 1].first, first) != Greater {
-        append_span(mut s, span)
-    } else {
-        let mut single = new_set()
-        list.push(mut single.spans, take span)
-        let mut merged = union(s, single)
-        s.spans = replace(mut merged.spans, list.new())
+    let mut lo = 0u64
+    let mut hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if touches(s.spans[mid].last, first) {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    let mut end = lo
+    let mut span = Span(first: clone(first), last: clone(last))
+    while end < n && touches(last, s.spans[end].first) {
+        if addr.compare(s.spans[end].first, span.first) == Less {
+            span.first = clone(s.spans[end].first)
+        }
+        if addr.compare(s.spans[end].last, span.last) == Greater {
+            span.last = clone(s.spans[end].last)
+        }
+        end += 1
+    }
+    if end == lo {
+        list.insert(mut s.spans, lo, take span)
+        return true
+    }
+    s.spans[lo] = take span
+    if end > lo + 1 {
+        for i in end .. n {
+            s.spans[lo + 1 + i - end] = clone(s.spans[i])
+        }
+        list.truncate(mut s.spans, n - (end - lo - 1))
     }
     true
+}
+
+/// Build a set from networks in any order in O(n log n) time.
+pub fn from_prefixes(items: List[prefix.Prefix]) -> IpSet {
+    let mut spans: List[Span] = list.with_capacity(list.len(items))
+    for p in items {
+        list.push(mut spans, Span(first: prefix.network(p), last: prefix.broadcast(p)))
+    }
+    list.sort_stable(
+        mut spans,
+        fn(left: Span, right: Span) -> Order {
+            addr.compare(left.first, right.first)
+        },
+    )
+    let mut out = new_set()
+    for span in spans {
+        append_span(mut out, span)
+    }
+    take out
 }
 
 pub fn add_prefix(mut s: IpSet, p: prefix.Prefix) {
