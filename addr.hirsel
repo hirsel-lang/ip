@@ -33,14 +33,26 @@ pub fn width(ip: IpAddr) -> u64 {
     }
 }
 
+fn to_std(ip: IpAddr) -> Ip noalloc {
+    match ip {
+        V4(a) => std.net.from_v4_bits(a.bits),
+        V6(a) => std.net.from_v6_bits(a.hi, a.lo),
+    }
+}
+
+fn from_std(ip: Ip) -> IpAddr {
+    match std.net.v4_bits(ip) {
+        Some(bits) => v4(bits),
+        None => {
+            let (hi, lo) = option.unwrap(std.net.v6_bits(ip))
+            v6(hi, lo)
+        },
+    }
+}
+
 /// Only the IPv4-mapped prefix ::ffff:0:0/96 collapses to IPv4.
 pub fn unmap(ip: IpAddr) -> IpAddr {
-    if let V6(a) = ip {
-        if a.hi == 0 && a.lo >> 32 == 0xffff {
-            return v4(int.narrow(a.lo & 0xffffffff))
-        }
-    }
-    clone(ip)
+    from_std(std.net.unmap_v4(to_std(ip)))
 }
 
 /// Numeric order within each family, with all IPv4 before IPv6.
@@ -96,144 +108,36 @@ pub fn prev(ip: IpAddr) -> Option[IpAddr] {
 }
 
 pub fn parse_v4(s: String) -> Result[Ipv4, Error] {
-    let mut bits = 0u32
-    let mut at = 0u64
-    for _ in 0u64 .. 4 {
-        let Some((part, end)) = string.next_split(s, at, ".") else {
-            return Error(InvalidAddress)
-        }
-        if string.byte_len(part) > 1 && string.starts_with(part, "0") {
-            return Error(InvalidAddress)
-        }
-        let Ok(n) = int.parse_uint(part, 10) else {
-            return Error(InvalidAddress)
-        }
-        if n > 255 {
-            return Error(InvalidAddress)
-        }
-        bits = (bits << 8) | int.narrow(n)
-        at = end
+    let Ok(ip) = std.net.parse_ip(s) else {
+        return Error(InvalidAddress)
     }
-    if at <= string.byte_len(s) {
+    let Some(bits) = std.net.v4_bits(ip) else {
         return Error(InvalidAddress)
     }
     Ok(Ipv4(bits))
 }
 
-// Parse one side of ::. A dotted tail consumes two groups and must end the address.
-fn groups(s: String, tail: bool, mut words: Inline[u64, 8]) -> Result[u64, Error] {
-    if s == "" {
-        return Ok(0)
-    }
-    let mut at = 0u64
-    let mut count = 0u64
-    while let Some((part, end)) = string.next_split(s, at, ":") {
-        if count == 8 {
-            return Error(InvalidAddress)
-        }
-        if tail && count <= 6 && end > string.byte_len(s) && string.contains(part, ".") {
-            let a = parse_v4(part)?
-            words[count] = int.widen(a.bits >> 16)
-            words[count + 1] = int.widen(a.bits & 65535)
-            return Ok(count + 2)
-        }
-        if string.byte_len(part) > 4 {
-            return Error(InvalidAddress)
-        }
-        let Ok(n) = int.parse_uint(part, 16) else {
-            return Error(InvalidAddress)
-        }
-        words[count] = n
-        count += 1
-        at = end
-    }
-    Ok(count)
-}
-
 pub fn parse_v6(s: String) -> Result[Ipv6, Error] {
-    let mut words: Inline[u64, 8] = [0; 8]
-    if let Some((head, tail)) = string.split_once(s, "::") {
-        let n = groups(head, false, mut words)?
-        let mut suffix: Inline[u64, 8] = [0; 8]
-        let m = groups(tail, true, mut suffix)?
-        if n + m >= 8 {
-            return Error(InvalidAddress)
-        }
-        for i in 0u64 .. m {
-            words[8 - m + i] = suffix[i]
-        }
-    } else if groups(s, true, mut words)? != 8 {
+    let Ok(ip) = std.net.parse_ip(s) else {
         return Error(InvalidAddress)
     }
-    let mut hi = 0u64
-    let mut lo = 0u64
-    for i in 0u64 .. 4 {
-        hi = (hi << 16) | words[i]
-        lo = (lo << 16) | words[i + 4]
+    let Some((hi, lo)) = std.net.v6_bits(ip) else {
+        return Error(InvalidAddress)
     }
     Ok(Ipv6(hi, lo))
 }
 
 pub fn parse(s: String) -> Result[IpAddr, Error] {
-    if string.contains(s, ":") {
-        Ok(V6(parse_v6(s)?))
-    } else {
-        Ok(V4(parse_v4(s)?))
+    let Ok(ip) = std.net.parse_ip(s) else {
+        return Error(InvalidAddress)
     }
-}
-
-fn dotted(n: u32) -> String {
-    "\(n >> 24).\((n >> 16) & 255).\((n >> 8) & 255).\(n & 255)"
+    Ok(from_std(ip))
 }
 
 /// RFC 5952, with dotted decimal for mapped addresses and leftmost ties.
 pub fn format(ip: IpAddr) -> String {
-    match ip {
-        V4(a) => dotted(a.bits),
-        V6(a) => if let V4(mapped) = unmap(ip) {
-            "::ffff:\(dotted(mapped.bits))"
-        } else {
-            hex_words(a)
-        },
-    }
-}
-
-fn hex_words(a: Ipv6) -> String {
-    let mut words: Inline[u64, 8] = [0; 8]
-    let mut start = 8u64
-    let mut best = 1u64
-    let mut run = 0u64
-    for i in 0u64 .. 8 {
-        let half = if i < 4 {
-            a.hi
-        } else {
-            a.lo
-        }
-        words[i] = (half >> (48 - (i % 4) * 16)) & 65535
-        if words[i] == 0 {
-            run += 1
-            if run > best {
-                start = i + 1 - run
-                best = run
-            }
-        } else {
-            run = 0
-        }
-    }
     let mut out = ""
-    let mut i = 0u64
-    while i < 8 {
-        if i == start {
-            string.push(mut out, "::")
-            i += best
-        } else {
-            if i != 0 && i != start + best {
-                string.push(mut out, ":")
-            }
-            string.push_uint(mut out, words[i], 16, 0, '0')
-            i += 1
-        }
-    }
+    std.net.push_ip(mut out, to_std(ip))
     take out
 }
 
