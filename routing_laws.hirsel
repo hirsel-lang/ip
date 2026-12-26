@@ -228,3 +228,103 @@ fn unions_preserve_gaps_and_cover_maximum_addresses() -> Result[(), ()] {
     assert(list.len(both) == 2 && both[0] == net("0.0.0.0/0") && both[1] == net("::/0"))
     Ok(())
 }
+
+fn by_one_bit(routes: Map[prefix.Prefix, u64], a: addr.IpAddr) -> Option[u64] {
+    let mut p = result.unwrap(prefix.new(a, addr.width(a)))
+    while true {
+        if let Some(value) = option.copied(map.get(routes, p)) {
+            return Some(value)
+        }
+        let Some(parent) = prefix.supernet(p) else {
+            return None
+        }
+        p = clone(parent)
+    }
+    None
+}
+
+@test
+fn compressed_edges_match_one_bit_search_during_churn() -> Result[(), ()] {
+    let mut t: trie.PrefixTrie[u64] = trie.new()
+    let mut routes: Map[prefix.Prefix, u64] = map.new()
+    let mut seed = 0x9369384f09da5678u64
+    let hosts: List[
+        addr.IpAddr,
+    ] = [
+        ip("10.0.0.0"),
+        ip("10.0.0.1"),
+        ip("10.0.0.3"),
+        ip("10.0.128.1"),
+        ip("2001:db8::"),
+        ip("2001:db8::1"),
+        ip("2001:db8:0:1::"),
+        ip("2001:db8:0:2::1"),
+    ]
+    let lengths: List[u64] = [0u64, 8, 16, 24, 31, 32, 63, 64, 65, 96, 127, 128]
+    for i in 0u64 .. 1024 {
+        let a = hosts[(draw(mut seed) >> 32) % list.len(hosts)]
+        let bits = lengths[(draw(mut seed) >> 32) % list.len(lengths)]
+        let p = result.unwrap(prefix.new(a, order.min(bits, addr.width(a))))
+        let key = prefix.masked(p)
+        if draw(mut seed) >> 63 == 0 {
+            assert(trie.remove(mut t, p) == map.remove(mut routes, key))
+        } else {
+            assert(trie.insert(mut t, p, i) == option.copied(map.get(routes, key)))
+            map.insert(mut routes, clone(key), i)
+        }
+        assert(trie.len(t) == map.len(routes))
+        assert(option.copied(trie.exact_match(t, p)) == option.copied(map.get(routes, key)))
+        let probe = hosts[(draw(mut seed) >> 32) % list.len(hosts)]
+        for target in [clone(a), clone(probe), prefix.broadcast(p)] {
+            assert(
+                option.copied(trie.longest_prefix_match(t, target)) == by_one_bit(routes, target),
+            )
+        }
+    }
+    Ok(())
+}
+
+@test
+fn maximal_cover_across_address_and_word_boundaries() -> Result[(), ()] {
+    let bounds = [
+        addr.v4(0),
+        addr.v4(1),
+        addr.v4(0x80000000),
+        addr.v4(int.U32_MAX - 1),
+        addr.v4(int.U32_MAX),
+        addr.v6(0, 0),
+        addr.v6(0, 1),
+        addr.v6(0, int.U64_MAX),
+        addr.v6(1, 0),
+        addr.v6(1, 1),
+        addr.v6(2, int.U64_MAX),
+        addr.v6(1u64 << 63, 0),
+        addr.v6(int.U64_MAX, 0),
+        addr.v6(int.U64_MAX, int.U64_MAX - 1),
+        addr.v6(int.U64_MAX, int.U64_MAX),
+    ]
+    for first in bounds {
+        for last in bounds {
+            if addr.width(first) != addr.width(last) || addr.compare(first, last) == Greater {
+                continue
+            }
+            let mut s = trie.new_set()
+            assert(trie.add_range(mut s, first, last))
+            let mut cursor = Some(clone(first))
+            for p in trie.prefixes(s) {
+                assert(Some(prefix.network(p)) == cursor)
+                assert(prefix.is_canonical(p))
+                assert(addr.compare(prefix.broadcast(p), last) != Greater)
+                if let Some(parent) = prefix.supernet(p) {
+                    assert(
+                        prefix.network(parent) != prefix.network(p)
+                            || addr.compare(prefix.broadcast(parent), last) == Greater,
+                    )
+                }
+                cursor = addr.next(prefix.broadcast(p))
+            }
+            assert(cursor == addr.next(last))
+        }
+    }
+    Ok(())
+}

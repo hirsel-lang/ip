@@ -87,9 +87,7 @@ pub fn add_range(mut s: IpSet, first: addr.IpAddr, last: addr.IpAddr) -> bool {
     }
     s.spans[lo] = take span
     if end > lo + 1 {
-        for i in end .. n {
-            s.spans[lo + 1 + i - end] = clone(s.spans[i])
-        }
+        list.copy_within(mut s.spans, end, lo + 1, n - end)
         list.truncate(mut s.spans, n - (end - lo - 1))
     }
     true
@@ -133,6 +131,35 @@ pub fn contains(s: IpSet, ip: addr.IpAddr) -> bool {
     lo < list.len(s.spans) && addr.compare(s.spans[lo].first, ip) != Greater
 }
 
+fn block_bits(first: u64, last: u64) -> u64 {
+    let size = int.wrapping_add(last - first, 1)
+    if size == 0 {
+        return 64
+    }
+    int.widen(order.min(int.trailing_zeros(first), option.unwrap(int.ilog2(size))))
+}
+
+fn cover_length(first: addr.IpAddr, last: addr.IpAddr) -> u64 {
+    match (first, last) {
+        (V4(a), V4(b)) => 32 - block_bits(int.widen(a.bits), int.widen(b.bits)),
+        (V6(a), V6(b)) => {
+            if a.hi == b.hi && b.lo != int.U64_MAX {
+                return 128 - block_bits(a.lo, b.lo)
+            }
+            if a.lo != 0 {
+                return 128 - int.widen(int.trailing_zeros(a.lo))
+            }
+            let last_full = if b.lo == int.U64_MAX {
+                b.hi
+            } else {
+                b.hi - 1
+            }
+            64 - block_bits(a.hi, last_full)
+        },
+        _ => fail("mixed-family span"),
+    }
+}
+
 /// Emit the unique minimal cover in network order. The largest aligned
 /// block starting at the first uncovered address cannot straddle a gap.
 pub fn prefixes(s: IpSet) -> List[prefix.Prefix] {
@@ -140,14 +167,7 @@ pub fn prefixes(s: IpSet) -> List[prefix.Prefix] {
     for span in s.spans {
         let mut first = clone(span.first)
         while true {
-            let mut p = result.unwrap(prefix.new(first, addr.width(first)))
-            while let Some(parent) = prefix.supernet(p) {
-                if prefix.network(parent) != first
-                    || addr.compare(prefix.broadcast(parent), span.last) == Greater {
-                    break
-                }
-                p = clone(parent)
-            }
+            let p = result.unwrap(prefix.new(first, cover_length(first, span.last)))
             let end = prefix.broadcast(p)
             list.push(mut out, take p)
             if end == span.last {
