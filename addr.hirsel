@@ -52,7 +52,12 @@ fn from_std(ip: Ip) -> IpAddr {
 
 /// Only the IPv4-mapped prefix ::ffff:0:0/96 collapses to IPv4.
 pub fn unmap(ip: IpAddr) -> IpAddr {
-    from_std(std.net.unmap_v4(to_std(ip)))
+    if let V6(a) = ip {
+        if a.hi == 0 && a.lo >> 32 == 0xffff {
+            return v4(int.truncate(a.lo))
+        }
+    }
+    ip
 }
 
 /// Numeric order within each family, with all IPv4 before IPv6.

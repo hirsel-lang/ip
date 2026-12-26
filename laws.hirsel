@@ -188,6 +188,16 @@ fn address_arithmetic_carries_without_wrapping_families() -> Result[(), ()] {
 
 @test
 fn special_destinations_and_mapped_equivalents() -> Result[(), ()] {
+    let lo = 0x0000ffff08080808u64
+    assert(addr.unmap(addr.v6(0, lo)) == addr.v4(0x08080808))
+    for bit in 0u64 .. 64 {
+        let near = addr.v6(1u64 << bit, lo)
+        assert(addr.unmap(near) == near)
+    }
+    for bit in 32u64 .. 64 {
+        let near = addr.v6(0, lo ^ (1u64 << bit))
+        assert(addr.unmap(near) == near)
+    }
     for s in [
         "0.0.0.0",
         "0.255.255.255",
