@@ -1,7 +1,17 @@
 //! Compressed radix routing. Edges skip the bits shared by every route below them.
 
-type Node[V]: shareable + send {
-    key: addr.IpAddr,
+type Node4[V]: shareable + send {
+    key: u32,
+    depth: u32,
+    parent: u64,
+    zero: u64,
+    one: u64,
+    value: Option[V],
+}
+
+type Node6[V]: shareable + send {
+    hi: u64,
+    lo: u64,
     depth: u64,
     parent: u64,
     zero: u64,
@@ -9,23 +19,26 @@ type Node[V]: shareable + send {
     value: Option[V],
 }
 
-/// Slots 0 and 1 are permanent roots. No edge targets a root, so 0 also
-/// denotes an absent child. Vacant slots link through their parent field.
+/// Slot 0 in each table is the permanent root once initialized. No edge targets
+/// slot 0, so 0 also denotes an absent child. Vacant slots link through parent.
 pub opaque type PrefixTrie[V]: shareable + send {
-    nodes: List[Node[V]],
-    free: u64,
+    v4: List[Node4[V]],
+    v6: List[Node6[V]],
+    free4: u64,
+    free6: u64,
     count: u64,
 }
 
-fn empty[V](key: addr.IpAddr, depth: u64, parent: u64) -> Node[V] {
-    Node(key: clone(key), depth, parent, zero: 0, one: 0, value: None)
+fn empty4[V](key: u32, depth: u32, parent: u64) -> Node4[V] {
+    Node4(key, depth, parent, zero: 0, one: 0, value: None)
+}
+
+fn empty6[V](hi: u64, lo: u64, depth: u64, parent: u64) -> Node6[V] {
+    Node6(hi, lo, depth, parent, zero: 0, one: 0, value: None)
 }
 
 pub fn new[V]() -> PrefixTrie[V] {
-    let mut nodes: List[Node[V]] = list.new()
-    list.push(mut nodes, empty(addr.v4(0), 0, 0))
-    list.push(mut nodes, empty(addr.v6(0, 0), 0, 0))
-    PrefixTrie(nodes: take nodes, free: 0, count: 0)
+    PrefixTrie(v4: list.new(), v6: list.new(), free4: 0, free6: 0, count: 0)
 }
 
 /// Number of distinct routes, including default routes.
@@ -33,45 +46,33 @@ pub fn len[V](t: PrefixTrie[V]) -> u64 {
     t.count
 }
 
-fn root(ip: addr.IpAddr) -> u64 {
-    match ip {
-        V4(_) => 0,
-        V6(_) => 1
+fn allocate4[V](mut t: PrefixTrie[V], parent: u64, key: u32, depth: u32) -> u64 {
+    let node: Node4[V] = empty4(key, depth, parent)
+    if t.free4 == 0 {
+        let i = list.len(t.v4)
+        list.push(mut t.v4, take node)
+        return i
     }
+    let i = t.free4
+    t.free4 = t.v4[i].parent
+    t.v4[i] = take node
+    i
 }
 
-fn bit(ip: addr.IpAddr, depth: u64) -> bool {
-    match ip {
-        V4(a) => (a.bits >> int.narrow(31 - depth)) & 1 != 0,
-        V6(a) => if depth < 64 {
-            (a.hi >> (63 - depth)) & 1 != 0
-        } else {
-            (a.lo >> (127 - depth)) & 1 != 0
-        },
+fn allocate6[V](mut t: PrefixTrie[V], parent: u64, hi: u64, lo: u64, depth: u64) -> u64 {
+    let node: Node6[V] = empty6(hi, lo, depth, parent)
+    if t.free6 == 0 {
+        let i = list.len(t.v6)
+        list.push(mut t.v6, take node)
+        return i
     }
+    let i = t.free6
+    t.free6 = t.v6[i].parent
+    t.v6[i] = take node
+    i
 }
 
-fn child[V](node: Node[V], right: bool) -> u64 {
-    if right {
-        node.one
-    } else {
-        node.zero
-    }
-}
-
-fn common(a: addr.IpAddr, b: addr.IpAddr) -> u64 {
-    match (a, b) {
-        (V4(x), V4(y)) => int.widen(int.leading_zeros(x.bits ^ y.bits)),
-        (V6(x), V6(y)) => if x.hi == y.hi {
-            64 + int.widen(int.leading_zeros(x.lo ^ y.lo))
-        } else {
-            int.widen(int.leading_zeros(x.hi ^ y.hi))
-        },
-        _ => fail("mixed-family edge"),
-    }
-}
-
-fn link[V](mut node: Node[V], right: bool, slot: u64) {
+fn link4[V](mut node: Node4[V], right: bool, slot: u64) {
     if right {
         node.one = slot
     } else {
@@ -79,127 +80,367 @@ fn link[V](mut node: Node[V], right: bool, slot: u64) {
     }
 }
 
-fn allocate[V](mut t: PrefixTrie[V], parent: u64, key: addr.IpAddr, depth: u64) -> u64 {
-    let node: Node[V] = empty(key, depth, parent)
-    if t.free == 0 {
-        let i = list.len(t.nodes)
-        list.push(mut t.nodes, take node)
-        return i
+fn link6[V](mut node: Node6[V], right: bool, slot: u64) {
+    if right {
+        node.one = slot
+    } else {
+        node.zero = slot
     }
-    let i = t.free
-    t.free = t.nodes[i].parent
-    t.nodes[i] = take node
-    i
 }
 
 /// Insert or replace a route, returning its former value. Host bits are ignored.
 pub fn insert[V](mut t: PrefixTrie[V], p: prefix.Prefix, take value: V) -> Option[V] {
-    let ip = prefix.address(p)
-    let mut i = root(ip)
     let limit = prefix.length(p)
-    while t.nodes[i].depth < limit {
-        let right = bit(ip, t.nodes[i].depth)
-        let j = child(t.nodes[i], right)
-        if j == 0 {
-            let slot = allocate(mut t, i, ip, limit)
-            link(mut t.nodes[i], right, slot)
-            i = slot
-            break
-        }
-        let shared = order.min(limit, common(ip, t.nodes[j].key))
-        if shared >= t.nodes[j].depth {
-            i = j
-        } else {
-            let split = allocate(mut t, i, ip, shared)
-            link(mut t.nodes[i], right, split)
-            let side = bit(t.nodes[j].key, shared)
-            link(mut t.nodes[split], side, j)
-            t.nodes[j].parent = split
-            i = split
-        }
+    match prefix.address(p) {
+        V4(a) => {
+            if list.len(t.v4) == 0 {
+                list.push(mut t.v4, empty4(0, 0, 0))
+            }
+            let bits = a.bits
+            let lim: u32 = int.narrow(limit)
+            let mut i = 0u64
+            while t.v4[i].depth < lim {
+                let d = t.v4[i].depth
+                let right = (bits >> (31u32 - d)) & 1 != 0
+                let j = if right {
+                    t.v4[i].one
+                } else {
+                    t.v4[i].zero
+                }
+                if j == 0 {
+                    let slot = allocate4(mut t, i, bits, lim)
+                    link4(mut t.v4[i], right, slot)
+                    i = slot
+                    break
+                }
+                let jkey = t.v4[j].key
+                let jdepth = t.v4[j].depth
+                let shared = order.min(lim, int.leading_zeros(bits ^ jkey))
+                if shared >= jdepth {
+                    i = j
+                } else {
+                    let split = allocate4(mut t, i, bits, shared)
+                    link4(mut t.v4[i], right, split)
+                    let side = (jkey >> (31u32 - shared)) & 1 != 0
+                    link4(mut t.v4[split], side, j)
+                    t.v4[j].parent = split
+                    i = split
+                }
+            }
+            let old = replace(mut t.v4[i].value, Some(take value))
+            if !option.is_some(old) {
+                t.count += 1
+            }
+            take old
+        },
+        V6(a) => {
+            if list.len(t.v6) == 0 {
+                list.push(mut t.v6, empty6(0, 0, 0, 0))
+            }
+            let hi = a.hi
+            let lo = a.lo
+            let mut i = 0u64
+            while t.v6[i].depth < limit {
+                let d = t.v6[i].depth
+                let right = if d < 64 {
+                    (hi << d) >= 0x8000000000000000u64
+                } else {
+                    (lo << (d - 64)) >= 0x8000000000000000u64
+                }
+                let j = if right {
+                    t.v6[i].one
+                } else {
+                    t.v6[i].zero
+                }
+                if j == 0 {
+                    let slot = allocate6(mut t, i, hi, lo, limit)
+                    link6(mut t.v6[i], right, slot)
+                    i = slot
+                    break
+                }
+                let jhi = t.v6[j].hi
+                let jlo = t.v6[j].lo
+                let jdepth = t.v6[j].depth
+                let common: u64 = if hi == jhi {
+                    64 + int.widen(int.leading_zeros(lo ^ jlo))
+                } else {
+                    int.widen(int.leading_zeros(hi ^ jhi))
+                }
+                let shared = order.min(limit, common)
+                if shared >= jdepth {
+                    i = j
+                } else {
+                    let split = allocate6(mut t, i, hi, lo, shared)
+                    link6(mut t.v6[i], right, split)
+                    let side = if shared < 64 {
+                        (jhi >> (63 - shared)) & 1 != 0
+                    } else {
+                        (jlo >> (127 - shared)) & 1 != 0
+                    }
+                    link6(mut t.v6[split], side, j)
+                    t.v6[j].parent = split
+                    i = split
+                }
+            }
+            let old = replace(mut t.v6[i].value, Some(take value))
+            if !option.is_some(old) {
+                t.count += 1
+            }
+            take old
+        },
     }
-    let old = replace(mut t.nodes[i].value, Some(take value))
-    if !option.is_some(old) {
-        t.count += 1
-    }
-    take old
 }
 
-fn locate[V](t: PrefixTrie[V], p: prefix.Prefix) -> Option[u64] {
-    let ip = prefix.address(p)
-    let mut i = root(ip)
-    let limit = prefix.length(p)
-    while t.nodes[i].depth < limit {
-        i = child(t.nodes[i], bit(ip, t.nodes[i].depth))
-        if i == 0 || t.nodes[i].depth > limit || common(ip, t.nodes[i].key) < t.nodes[i].depth {
+fn locate4[V](t: PrefixTrie[V], bits: u32, limit: u32) -> Option[u64] {
+    if list.len(t.v4) == 0 {
+        return None
+    }
+    let mut i = 0u64
+    let mut depth = 0u32
+    let mut zero = t.v4[0].zero
+    let mut one = t.v4[0].one
+    while depth < limit {
+        i = if (bits >> (31u32 - depth)) & 1 != 0 {
+            one
+        } else {
+            zero
+        }
+        if i == 0 {
             return None
         }
+        let node = t.v4[i]
+        depth = node.depth
+        if depth > limit || int.leading_zeros(bits ^ node.key) < depth {
+            return None
+        }
+        zero = node.zero
+        one = node.one
+    }
+    Some(i)
+}
+
+fn locate6[V](t: PrefixTrie[V], hi: u64, lo: u64, limit: u64) -> Option[u64] {
+    if list.len(t.v6) == 0 {
+        return None
+    }
+    let mut i = 0u64
+    let mut depth = 0u64
+    let mut zero = t.v6[0].zero
+    let mut one = t.v6[0].one
+    while depth < limit {
+        let right = if depth < 64 {
+            (hi >> (63 - depth)) & 1 != 0
+        } else {
+            (lo >> (127 - depth)) & 1 != 0
+        }
+        i = if right {
+            one
+        } else {
+            zero
+        }
+        if i == 0 {
+            return None
+        }
+        let node = t.v6[i]
+        depth = node.depth
+        if depth > limit {
+            return None
+        }
+        let mismatch = if depth <= 64 {
+            int.widen(int.leading_zeros(hi ^ node.hi)) < depth
+        } else {
+            hi != node.hi || int.widen(int.leading_zeros(lo ^ node.lo)) < depth - 64
+        }
+        if mismatch {
+            return None
+        }
+        zero = node.zero
+        one = node.one
     }
     Some(i)
 }
 
 /// Borrow the value of this network only.
 pub fn exact_match[V](t: PrefixTrie[V], p: prefix.Prefix) -> Option[View[V]] in t {
-    let Some(i) = locate(t, p) else {
-        return None
-    }
-    match t.nodes[i].value {
-        Some(v) => Some(v),
-        None => None
+    let limit = prefix.length(p)
+    match prefix.address(p) {
+        V4(a) => {
+            let Some(i) = locate4(t, a.bits, int.narrow(limit)) else {
+                return None
+            }
+            match t.v4[i].value {
+                Some(v) => Some(v),
+                None => None
+            }
+        },
+        V6(a) => {
+            let Some(i) = locate6(t, a.hi, a.lo, limit) else {
+                return None
+            }
+            match t.v6[i].value {
+                Some(v) => Some(v),
+                None => None
+            }
+        },
     }
 }
 
 /// Borrow the most specific covering route, including a possible /0.
 pub fn longest_prefix_match[V](t: PrefixTrie[V], ip: addr.IpAddr) -> Option[View[V]] in t {
-    let mut i = root(ip)
-    let mut best = i
-    let width = addr.width(ip)
-    while t.nodes[i].depth < width {
-        i = child(t.nodes[i], bit(ip, t.nodes[i].depth))
-        if i == 0 || common(ip, t.nodes[i].key) < t.nodes[i].depth {
-            break
-        }
-        if option.is_some(t.nodes[i].value) {
-            best = i
-        }
-    }
-    match t.nodes[best].value {
-        Some(v) => Some(v),
-        None => None
+    match ip {
+        V4(a) => {
+            if list.len(t.v4) == 0 {
+                return None
+            }
+            let bits = a.bits
+            let root = t.v4[0]
+            let mut best = 0u64
+            let mut i = if bits >= 0x80000000u32 {
+                root.one
+            } else {
+                root.zero
+            }
+            while i != 0 {
+                let node = t.v4[i]
+                let d = node.depth
+                if int.leading_zeros(bits ^ node.key) < d {
+                    break
+                }
+                if option.is_some(node.value) {
+                    best = i
+                }
+                if d == 32 {
+                    break
+                }
+                i = if (bits >> (31u32 - d)) & 1 != 0 {
+                    node.one
+                } else {
+                    node.zero
+                }
+            }
+            match t.v4[best].value {
+                Some(v) => Some(v),
+                None => None
+            }
+        },
+        V6(a) => {
+            if list.len(t.v6) == 0 {
+                return None
+            }
+            let hi = a.hi
+            let lo = a.lo
+            let root = t.v6[0]
+            let mut best = 0u64
+            let mut i = if (hi >> 63) != 0 {
+                root.one
+            } else {
+                root.zero
+            }
+            while i != 0 {
+                let node = t.v6[i]
+                let d = node.depth
+                let mismatch = if d <= 64 {
+                    int.widen(int.leading_zeros(hi ^ node.hi)) < d
+                } else {
+                    hi != node.hi || int.widen(int.leading_zeros(lo ^ node.lo)) < d - 64
+                }
+                if mismatch {
+                    break
+                }
+                if option.is_some(node.value) {
+                    best = i
+                }
+                if d == 128 {
+                    break
+                }
+                let right = if d < 64 {
+                    ((hi << d) >> 63) != 0
+                } else {
+                    ((lo << (d - 64)) >> 63) != 0
+                }
+                i = if right {
+                    node.one
+                } else {
+                    node.zero
+                }
+            }
+            match t.v6[best].value {
+                Some(v) => Some(v),
+                None => None
+            }
+        },
     }
 }
 
 /// Remove this network only. Descendants stay reachable.
 pub fn remove[V](mut t: PrefixTrie[V], p: prefix.Prefix) -> Option[V] {
-    let Some(slot) = locate(t, p) else {
-        return None
+    let limit = prefix.length(p)
+    match prefix.address(p) {
+        V4(a) => {
+            let Some(slot) = locate4(t, a.bits, int.narrow(limit)) else {
+                return None
+            }
+            let old = replace(mut t.v4[slot].value, None)
+            if !option.is_some(old) {
+                return None
+            }
+            t.count -= 1
+            let mut i = slot
+            while i != 0 && !option.is_some(t.v4[i].value) {
+                let left = t.v4[i].zero
+                let right = t.v4[i].one
+                if left != 0 && right != 0 {
+                    break
+                }
+                let next = if left != 0 {
+                    left
+                } else {
+                    right
+                }
+                let parent = t.v4[i].parent
+                let side = t.v4[parent].one == i
+                link4(mut t.v4[parent], side, next)
+                if next != 0 {
+                    t.v4[next].parent = parent
+                }
+                t.v4[i].parent = t.free4
+                t.free4 = i
+                i = parent
+            }
+            take old
+        },
+        V6(a) => {
+            let Some(slot) = locate6(t, a.hi, a.lo, limit) else {
+                return None
+            }
+            let old = replace(mut t.v6[slot].value, None)
+            if !option.is_some(old) {
+                return None
+            }
+            t.count -= 1
+            let mut i = slot
+            while i != 0 && !option.is_some(t.v6[i].value) {
+                let left = t.v6[i].zero
+                let right = t.v6[i].one
+                if left != 0 && right != 0 {
+                    break
+                }
+                let next = if left != 0 {
+                    left
+                } else {
+                    right
+                }
+                let parent = t.v6[i].parent
+                let side = t.v6[parent].one == i
+                link6(mut t.v6[parent], side, next)
+                if next != 0 {
+                    t.v6[next].parent = parent
+                }
+                t.v6[i].parent = t.free6
+                t.free6 = i
+                i = parent
+            }
+            take old
+        },
     }
-    let old = replace(mut t.nodes[slot].value, None)
-    if !option.is_some(old) {
-        return None
-    }
-    t.count -= 1
-    let mut i = slot
-    while i > 1 && !option.is_some(t.nodes[i].value) {
-        let left = t.nodes[i].zero
-        let right = t.nodes[i].one
-        if left != 0 && right != 0 {
-            break
-        }
-        let next = if left != 0 {
-            left
-        } else {
-            right
-        }
-        let parent = t.nodes[i].parent
-        let side = t.nodes[parent].one == i
-        link(mut t.nodes[parent], side, next)
-        if next != 0 {
-            t.nodes[next].parent = parent
-        }
-        t.nodes[i].parent = t.free
-        t.free = i
-        i = parent
-    }
-    take old
 }
