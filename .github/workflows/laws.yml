@@ -40,6 +40,8 @@ jobs:
         hirsel.ai/ip@1/laws/ranges_in_any_order_match_an_address_table
         hirsel.ai/ip@1/laws/special_destinations_and_mapped_equivalents
         hirsel.ai/ip@1/laws/unions_preserve_gaps_and_cover_maximum_addresses
+        hirsel.ai/ip@1/laws/compressed_edges_match_one_bit_search_during_churn
+        hirsel.ai/ip@1/laws/maximal_cover_across_address_and_word_boundaries
       floors: '{".":17}'
       corpus: |-
         . --exact hirsel.ai/ip@1/laws/netip_prefix_membership
