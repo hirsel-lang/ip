@@ -1,149 +1,200 @@
 //! IP sets are sorted, disjoint inclusive intervals, never adjacent within a family.
 
-type Span: shareable + send {
-    first: addr.IpAddr,
-    last: addr.IpAddr
+type Span6: shareable + send + plain {
+    first: addr.Ipv6,
+    last: addr.Ipv6
 }
 
+// An IPv4 interval is one word, first address above last, so words sort by first address.
 pub opaque type IpSet: shareable + send {
-    spans: List[Span]
+    v4: List[u64],
+    v6: List[Span6]
 }
 
 pub fn new_set() -> IpSet {
-    IpSet(spans: list.new())
+    IpSet(v4: list.new(), v6: list.new())
 }
 
-fn touches(left: addr.IpAddr, right: addr.IpAddr) -> bool {
-    match left {
-        V4(a) => match right {
-            V4(b) => a.bits >= b.bits || a.bits + 1 == b.bits,
-            V6(_) => false,
-        },
-        V6(a) => match right {
-            V4(_) => true,
-            V6(b) => if a.hi == b.hi {
-                a.lo >= b.lo || a.lo + 1 == b.lo
-            } else {
-                a.hi > b.hi || (b.lo == 0 && a.lo == int.U64_MAX && a.hi + 1 == b.hi)
-            },
-        },
+fn first4(span: u64) -> u64 noalloc {
+    span >> 32
+}
+
+fn last4(span: u64) -> u64 noalloc {
+    span & 0xffffffff
+}
+
+fn span4(first: u32, last: u32) -> u64 noalloc {
+    int.widen(first) << 32 | int.widen(last)
+}
+
+fn before6(a: addr.Ipv6, b: addr.Ipv6) -> bool noalloc {
+    a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo)
+}
+
+// Whether a reaches b's first address or the one just before it.
+fn touches4(a: u64, b: u64) -> bool noalloc {
+    last4(a) + 1 >= first4(b)
+}
+
+fn touches6(a: Span6, b: Span6) -> bool noalloc {
+    let last = a.last
+    let first = b.first
+    if last.hi == first.hi {
+        last.lo >= first.lo || last.lo + 1 == first.lo
+    } else {
+        last.hi > first.hi || (first.lo == 0 && last.lo == int.U64_MAX && last.hi + 1 == first.hi)
     }
 }
 
-fn before(left: addr.IpAddr, right: addr.IpAddr) -> bool {
-    match left {
-        V4(a) => match right {
-            V4(b) => a.bits < b.bits,
-            V6(_) => true,
+fn join4(a: u64, b: u64) -> u64 noalloc {
+    order.min(first4(a), first4(b)) << 32 | order.max(last4(a), last4(b))
+}
+
+fn join6(a: Span6, b: Span6) -> Span6 noalloc {
+    Span6(
+        first: if before6(b.first, a.first) {
+            b.first
+        } else {
+            a.first
         },
-        V6(a) => match right {
-            V4(_) => false,
-            V6(b) => a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo),
+        last: if before6(a.last, b.last) {
+            b.last
+        } else {
+            a.last
         },
+    )
+}
+
+fn starts_before4(a: u64, b: u64) -> bool noalloc {
+    a < b
+}
+
+fn starts_before6(a: Span6, b: Span6) -> bool noalloc {
+    before6(a.first, b.first)
+}
+
+fn append_span[T: plain](
+    mut out: List[T],
+    span: T,
+    touches: scoped fn(T, T) -> bool,
+    join: scoped fn(T, T) -> T,
+) {
+    let n = list.len(out)
+    if n > 0 && touches(out[n - 1], span) {
+        out[n - 1] = join(out[n - 1], span)
+    } else {
+        list.push(mut out, span)
     }
 }
 
-fn append_span(mut out: IpSet, span: Span) {
-    let n = list.len(out.spans)
-    if n > 0 {
-        if touches(out.spans[n - 1].last, span.first) {
-            if before(out.spans[n - 1].last, span.last) {
-                out.spans[n - 1].last = clone(span.last)
-            }
-            return
-        }
-    }
-    list.push(mut out.spans, clone(span))
-}
-
-/// Merge in linear time in the number of input intervals.
-pub fn union(a: IpSet, b: IpSet) -> IpSet {
-    if list.is_empty(a.spans) {
-        if list.is_empty(b.spans) {
-            return new_set()
-        }
-        return clone(b)
-    }
-    if list.is_empty(b.spans) {
-        return clone(a)
-    }
-    let mut out = IpSet(spans: list.with_capacity(list.len(a.spans) + list.len(b.spans)))
+fn merge[T: plain](
+    a: List[T],
+    b: List[T],
+    starts_before: scoped fn(T, T) -> bool,
+    touches: scoped fn(T, T) -> bool,
+    join: scoped fn(T, T) -> T,
+) -> List[T] {
+    let mut out: List[T] = list.with_capacity(list.len(a) + list.len(b))
     let mut i = 0u64
     let mut j = 0u64
-    while i < list.len(a.spans) || j < list.len(b.spans) {
-        if j == list.len(b.spans)
-            || (
-                i < list.len(a.spans) && addr.compare(a.spans[i].first, b.spans[j].first) != Greater
-            ) {
-            append_span(mut out, a.spans[i])
+    while i < list.len(a) || j < list.len(b) {
+        if j == list.len(b) || (i < list.len(a) && !starts_before(b[j], a[i])) {
+            append_span(mut out, a[i], touches, join)
             i += 1
         } else {
-            append_span(mut out, b.spans[j])
+            append_span(mut out, b[j], touches, join)
             j += 1
         }
     }
     take out
 }
 
-/// Add an inclusive range. Reversed or mixed-family bounds leave the set unchanged.
-/// Finds its place in logarithmic time, then shifts the later intervals once.
-/// Use `from_prefixes` to load a large unsorted list.
-pub fn add_range(mut s: IpSet, first: addr.IpAddr, last: addr.IpAddr) -> bool {
-    if addr.width(first) != addr.width(last) || addr.compare(first, last) == Greater {
-        return false
-    }
-    let n = list.len(s.spans)
+/// Merge in linear time in the number of input intervals.
+pub fn union(a: IpSet, b: IpSet) -> IpSet {
+    IpSet(
+        v4: merge(a.v4, b.v4, starts_before4, touches4, join4),
+        v6: merge(a.v6, b.v6, starts_before6, touches6, join6),
+    )
+}
+
+fn add_span[T: plain](
+    mut spans: List[T],
+    added: T,
+    touches: scoped fn(T, T) -> bool,
+    join: scoped fn(T, T) -> T,
+) {
+    let n = list.len(spans)
     let mut lo = 0u64
     let mut hi = n
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        if touches(s.spans[mid].last, first) {
+        if touches(spans[mid], added) {
             hi = mid
         } else {
             lo = mid + 1
         }
     }
     let mut end = lo
-    let mut span = Span(first: clone(first), last: clone(last))
-    while end < n && touches(last, s.spans[end].first) {
-        if addr.compare(s.spans[end].first, span.first) == Less {
-            span.first = clone(s.spans[end].first)
-        }
-        if addr.compare(s.spans[end].last, span.last) == Greater {
-            span.last = clone(s.spans[end].last)
-        }
+    let mut span = added
+    while end < n && touches(added, spans[end]) {
+        span = join(span, spans[end])
         end += 1
     }
     if end == lo {
-        list.insert(mut s.spans, lo, take span)
-        return true
+        list.insert(mut spans, lo, span)
+        return
     }
-    s.spans[lo] = take span
+    spans[lo] = span
     if end > lo + 1 {
-        list.copy_within(mut s.spans, end, lo + 1, n - end)
-        list.truncate(mut s.spans, n - (end - lo - 1))
+        list.copy_within(mut spans, end, lo + 1, n - end)
+        list.truncate(mut spans, n - (end - lo - 1))
+    }
+}
+
+/// Add an inclusive range. Reversed or mixed-family bounds leave the set unchanged.
+/// Finds its place in logarithmic time, then shifts the later intervals once.
+/// Use `from_prefixes` to load a large unsorted list.
+pub fn add_range(mut s: IpSet, first: addr.IpAddr, last: addr.IpAddr) -> bool {
+    match (first, last) {
+        (V4(a), V4(b)) => if a.bits > b.bits {
+            return false
+        } else {
+            add_span(mut s.v4, span4(a.bits, b.bits), touches4, join4)
+        },
+        (V6(a), V6(b)) => if before6(b, a) {
+            return false
+        } else {
+            add_span(mut s.v6, Span6(first: a, last: b), touches6, join6)
+        },
+        (V4(_), V6(_)) | (V6(_), V4(_)) => return false,
     }
     true
 }
 
 /// Build a set from networks in any order in O(n log n) time.
 pub fn from_prefixes(items: List[prefix.Prefix]) -> IpSet {
-    if list.is_empty(items) {
-        return new_set()
-    }
-    let mut spans: List[Span] = list.with_capacity(list.len(items))
+    let mut v4: List[u64] = list.new()
+    let mut v6: List[Span6] = list.new()
     for p in items {
-        list.push(mut spans, Span(first: prefix.network(p), last: prefix.broadcast(p)))
+        match (prefix.network(p), prefix.broadcast(p)) {
+            (V4(first), V4(last)) => list.push(mut v4, span4(first.bits, last.bits)),
+            (V6(first), V6(last)) => list.push(mut v6, Span6(first, last)),
+            _ => fail("mixed-family network"),
+        }
     }
+    list.sort_ordered(mut v4)
     list.sort_stable(
-        mut spans,
-        fn(left: Span, right: Span) -> Order {
-            addr.compare(left.first, right.first)
+        mut v6,
+        fn(left: Span6, right: Span6) -> Order {
+            order.compare((left.first.hi, left.first.lo), (right.first.hi, right.first.lo))
         },
     )
-    let mut out = IpSet(spans: list.with_capacity(list.len(spans)))
-    for span in spans {
-        append_span(mut out, span)
+    let mut out = new_set()
+    for span in v4 {
+        append_span(mut out.v4, span, touches4, join4)
+    }
+    for span in v6 {
+        append_span(mut out.v6, span, touches6, join6)
     }
     take out
 }
@@ -154,21 +205,45 @@ pub fn add_prefix(mut s: IpSet, p: prefix.Prefix) {
 
 /// Binary search by inclusive upper bound.
 pub fn contains(s: IpSet, ip: addr.IpAddr) -> bool {
-    if list.is_empty(s.spans) {
-        return false
+    match ip {
+        V4(a) => contains4(s.v4, int.widen(a.bits)),
+        V6(a) => contains6(s.v6, a),
     }
-    let n = list.len(s.spans)
+}
+
+// Selects instead of branching: the outcome of each step is a coin toss to a predictor.
+fn contains4(spans: List[u64], ip: u64) -> bool noalloc {
     let mut lo = 0u64
-    let mut hi = n
+    let mut hi = list.len(spans)
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        if before(s.spans[mid].last, ip) {
+        let below = last4(spans[mid]) < ip
+        lo = if below {
+            mid + 1
+        } else {
+            lo
+        }
+        hi = if below {
+            hi
+        } else {
+            mid
+        }
+    }
+    lo < list.len(spans) && first4(spans[lo]) <= ip
+}
+
+fn contains6(spans: List[Span6], ip: addr.Ipv6) -> bool noalloc {
+    let mut lo = 0u64
+    let mut hi = list.len(spans)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if before6(spans[mid].last, ip) {
             lo = mid + 1
         } else {
             hi = mid
         }
     }
-    lo < n && !before(ip, s.spans[lo].first)
+    lo < list.len(spans) && !before6(ip, spans[lo].first)
 }
 
 fn block_bits(first: u64, last: u64) -> u64 {
@@ -229,23 +304,15 @@ fn push_cover6(mut out: List[prefix.Prefix], from: addr.Ipv6, to: addr.Ipv6) {
     }
 }
 
-fn cover(spans: List[Span]) -> List[prefix.Prefix] {
-    let mut out: List[prefix.Prefix] = list.with_capacity(list.len(spans))
-    for span in spans {
-        match (span.first, span.last) {
-            (V4(first), V4(last)) => push_cover4(mut out, first.bits, last.bits),
-            (V6(first), V6(last)) => push_cover6(mut out, first, last),
-            _ => fail("mixed-family span"),
-        }
-    }
-    take out
-}
-
 /// Emit the unique minimal cover in network order. The largest aligned
 /// block starting at the first uncovered address cannot straddle a gap.
 pub fn prefixes(s: IpSet) -> List[prefix.Prefix] {
-    if list.is_empty(s.spans) {
-        return list.new()
+    let mut out: List[prefix.Prefix] = list.with_capacity(list.len(s.v4) + list.len(s.v6))
+    for span in s.v4 {
+        push_cover4(mut out, int.truncate(first4(span)), int.truncate(span))
     }
-    cover(s.spans)
+    for span in s.v6 {
+        push_cover6(mut out, span.first, span.last)
+    }
+    take out
 }
