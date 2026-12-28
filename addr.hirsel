@@ -165,8 +165,7 @@ pub fn parse_addr_port(s: String) -> Result[AddrPort, Error] {
 }
 
 pub fn format_addr_port(ap: AddrPort) -> String {
-    match ap.ip {
-        V4(_) => "\(format(ap.ip)):\(ap.port)",
-        V6(_) => "[\(format(ap.ip))]:\(ap.port)",
-    }
+    let mut out = ""
+    std.net.push_addr(mut out, Addr(ip: to_std(ap.ip), port: ap.port))
+    take out
 }
