@@ -40,16 +40,6 @@ fn to_std(ip: IpAddr) -> Ip noalloc {
     }
 }
 
-fn from_std(ip: Ip) -> IpAddr {
-    match std.net.v4_bits(ip) {
-        Some(bits) => v4(bits),
-        None => {
-            let (hi, lo) = option.unwrap(std.net.v6_bits(ip))
-            v6(hi, lo)
-        },
-    }
-}
-
 /// Only the IPv4-mapped prefix ::ffff:0:0/96 collapses to IPv4.
 pub fn unmap(ip: IpAddr) -> IpAddr {
     if let V6(a) = ip {
@@ -112,31 +102,149 @@ pub fn prev(ip: IpAddr) -> Option[IpAddr] {
     }
 }
 
-pub fn parse_v4(s: String) -> Result[Ipv4, Error] {
-    let Ok(ip) = std.net.parse_ip(s) else {
+fn dotted(b: Bytes, start: u64) -> Result[Ipv4, Error] noalloc {
+    let n = list.len(b)
+    if n - start < 7 || n - start > 15 {
         return Error(InvalidAddress)
     }
-    let Some(bits) = std.net.v4_bits(ip) else {
+    let mut at = start
+    let mut bits = 0u32
+    for part in 0u64 .. 4 {
+        if at >= n {
+            return Error(InvalidAddress)
+        }
+        let first = int.wrapping_sub(b[at], b'0')
+        if first > 9 {
+            return Error(InvalidAddress)
+        }
+        let mut octet: u32 = int.widen(first)
+        at += 1
+        if at < n && b[at] != b'.' {
+            let second = int.wrapping_sub(b[at], b'0')
+            if first == 0 || second > 9 {
+                return Error(InvalidAddress)
+            }
+            octet = octet * 10 + int.widen(second)
+            at += 1
+            if at < n && b[at] != b'.' {
+                let third = int.wrapping_sub(b[at], b'0')
+                if third > 9 {
+                    return Error(InvalidAddress)
+                }
+                octet = octet * 10 + int.widen(third)
+                if octet > 255 {
+                    return Error(InvalidAddress)
+                }
+                at += 1
+            }
+        }
+        bits = (bits << 8) | octet
+        if part < 3 {
+            if at >= n || b[at] != b'.' {
+                return Error(InvalidAddress)
+            }
+            at += 1
+        }
+    }
+    if at != n {
         return Error(InvalidAddress)
     }
     Ok(Ipv4(bits))
 }
 
-pub fn parse_v6(s: String) -> Result[Ipv6, Error] {
-    let Ok(ip) = std.net.parse_ip(s) else {
+fn colon(b: Bytes) -> Result[Ipv6, Error] noalloc {
+    let n = list.len(b)
+    if n < 2 || n > 45 {
         return Error(InvalidAddress)
     }
-    let Some((hi, lo)) = std.net.v6_bits(ip) else {
+    let mut words: Inline[u64, 8] = [0; 8]
+    let mut used = 0u64
+    let mut gap = 8u64
+    let mut at = 0u64
+    if b[0] == b':' {
+        if b[1] != b':' {
+            return Error(InvalidAddress)
+        }
+        gap = 0
+        at = 2
+    }
+    while at < n {
+        if used == 8 {
+            return Error(InvalidAddress)
+        }
+        let first = at
+        let mut word = 0u64
+        while at < n {
+            let digit = std.hex.digit(b[at])
+            if digit == 255 {
+                break
+            }
+            word = (word << 4) | int.widen(digit)
+            at += 1
+        }
+        if first == at || at - first > 4 {
+            return Error(InvalidAddress)
+        }
+        if at < n && b[at] == b'.' {
+            if used > 6 {
+                return Error(InvalidAddress)
+            }
+            let v = dotted(b, first)?
+            words[used] = int.widen(v.bits >> 16)
+            words[used + 1] = int.widen(v.bits & 65535)
+            used += 2
+            break
+        }
+        words[used] = word
+        used += 1
+        if at == n {
+            break
+        }
+        if b[at] != b':' || at + 1 == n {
+            return Error(InvalidAddress)
+        }
+        at += 1
+        if b[at] == b':' {
+            if gap != 8 || used == 8 {
+                return Error(InvalidAddress)
+            }
+            gap = used
+            at += 1
+        }
+    }
+    if gap != 8 {
+        if used >= 8 {
+            return Error(InvalidAddress)
+        }
+        let missing = 8 - used
+        while used > gap {
+            used -= 1
+            words[used + missing] = words[used]
+            words[used] = 0
+        }
+    } else if used != 8 {
         return Error(InvalidAddress)
     }
+    let hi = (words[0] << 48) | (words[1] << 32) | (words[2] << 16) | words[3]
+    let lo = (words[4] << 48) | (words[5] << 32) | (words[6] << 16) | words[7]
     Ok(Ipv6(hi, lo))
 }
 
+pub fn parse_v4(s: String) -> Result[Ipv4, Error] {
+    dotted(string.as_bytes(s), 0)
+}
+
+pub fn parse_v6(s: String) -> Result[Ipv6, Error] {
+    colon(string.as_bytes(s))
+}
+
 pub fn parse(s: String) -> Result[IpAddr, Error] {
-    let Ok(ip) = std.net.parse_ip(s) else {
-        return Error(InvalidAddress)
+    let b = string.as_bytes(s)
+    if list.len(b) >= 7 && b[0] != b':' && (b[3] == b'.' || b[2] == b'.' || b[1] == b'.') {
+        Ok(V4(dotted(b, 0)?))
+    } else {
+        Ok(V6(colon(b)?))
     }
-    Ok(from_std(ip))
 }
 
 /// RFC 5952, with dotted decimal for mapped addresses and leftmost ties.
