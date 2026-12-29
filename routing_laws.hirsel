@@ -334,7 +334,9 @@ fn wider_stride_preserves_short_routes_and_reused_slots() -> Result[(), ()] {
     let mut t: trie.PrefixTrie[u64] = trie.new()
     let mut routes: List[Route] = list.new()
     for family in [ip("10.2.3.4"), ip("2001:db8:0:1::1")] {
-        let depths: List[u64] = [0, 5, 6, 7, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128]
+        let depths: List[
+            u64,
+        ] = [0, 5, 6, 7, 8, 15, 16, 17, 19, 20, 23, 24, 27, 28, 31, 32, 63, 64, 65, 127, 128]
         for d in depths {
             if d <= addr.width(family) {
                 let p = result.unwrap(prefix.new(family, d))
@@ -357,6 +359,21 @@ fn wider_stride_preserves_short_routes_and_reused_slots() -> Result[(), ()] {
             assert(trie.remove(mut t, p) == Some(i))
             verify(t, routes, a)
         }
+    }
+    // Reuse the emptied groups with routes ending on both sides of
+    // each stride. Removing the hosts must expose the shorter routes.
+    for i in 0u64 .. 65 {
+        let a = addr.v4(0x0a020380 | int.narrow(i))
+        let p = result.unwrap(prefix.new(a, 32))
+        assert(trie.insert(mut t, p, 100 + i) == None)
+    }
+    for i in 0u64 .. 65 {
+        let a = addr.v4(0x0a020380 | int.narrow(i))
+        let p = result.unwrap(prefix.new(a, 32))
+        assert(option.copied(trie.longest_prefix_match(t, a)) == Some(100 + i))
+        assert(trie.remove(mut t, p) == Some(100 + i))
+        verify(t, routes, a)
+        verify(t, routes, ip("10.2.3.4"))
     }
     for r in routes {
         assert(option.copied(trie.exact_match(t, r.p)) == Some(r.value))

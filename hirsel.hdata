@@ -10,6 +10,7 @@ pkg_v1.Package(
         ("classify.hirsel", "classify"),
         ("prefix.hirsel", "prefix"),
         ("trie.hirsel", "trie"),
+        ("ipv4.hirsel", "trie"),
         ("set.hirsel", "trie"),
     ],
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],

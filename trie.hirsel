@@ -18,7 +18,7 @@ type Tree[V]: shareable + send {
 }
 
 pub opaque type PrefixTrie[V]: shareable + send {
-    v4: Tree[V],
+    v4: Routes4[V],
     v6: Tree[V],
 }
 
@@ -27,7 +27,7 @@ fn empty[V]() -> Tree[V] {
 }
 
 pub fn new[V]() -> PrefixTrie[V] {
-    PrefixTrie(v4: empty(), v6: empty())
+    PrefixTrie(v4: new4(), v6: empty())
 }
 
 pub fn len[V](t: PrefixTrie[V]) -> u64 {
@@ -147,7 +147,7 @@ fn add[V](mut t: Tree[V], hi: u64, lo: u64, depth: u64, take value: V) -> Option
 pub fn insert[V](mut t: PrefixTrie[V], p: prefix.Prefix, take value: V) -> Option[V] {
     let depth = prefix.length(p)
     match prefix.address(p) {
-        V4(a) => add(mut t.v4, int.widen(a.bits) << 32, 0, depth, take value),
+        V4(a) => add4(mut t.v4, int.widen(a.bits), depth, take value),
         V6(a) => add(mut t.v6, a.hi, a.lo, depth, take value),
     }
 }
@@ -176,7 +176,7 @@ fn find[V](t: Tree[V], hi: u64, lo: u64, depth: u64) -> Option[View[V]] in t {
 pub fn exact_match[V](t: PrefixTrie[V], p: prefix.Prefix) -> Option[View[V]] in t {
     let depth = prefix.length(p)
     match prefix.address(p) {
-        V4(a) => find(t.v4, int.widen(a.bits) << 32, 0, depth),
+        V4(a) => find4(t.v4, int.widen(a.bits), depth),
         V6(a) => find(t.v6, a.hi, a.lo, depth),
     }
 }
@@ -216,7 +216,7 @@ fn lookup[V](t: Tree[V], hi: u64, lo: u64) -> Option[View[V]] in t {
 /// Borrow the most specific covering route, including a possible /0.
 pub fn longest_prefix_match[V](t: PrefixTrie[V], ip: addr.IpAddr) -> Option[View[V]] in t {
     match ip {
-        V4(a) => lookup(t.v4, int.widen(a.bits) << 32, 0),
+        V4(a) => lookup4(t.v4, int.widen(a.bits)),
         V6(a) => lookup(t.v6, a.hi, a.lo),
     }
 }
@@ -273,7 +273,7 @@ fn erase[V](mut t: Tree[V], hi: u64, lo: u64, depth: u64) -> Option[V] {
 pub fn remove[V](mut t: PrefixTrie[V], p: prefix.Prefix) -> Option[V] {
     let depth = prefix.length(p)
     match prefix.address(p) {
-        V4(a) => erase(mut t.v4, int.widen(a.bits) << 32, 0, depth),
+        V4(a) => erase4(mut t.v4, int.widen(a.bits), depth),
         V6(a) => erase(mut t.v6, a.hi, a.lo, depth),
     }
 }
