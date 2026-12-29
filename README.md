@@ -81,8 +81,11 @@ yield one canonical prefix. Shorter or out-of-range lengths are errors.
 `trie.new` creates a `PrefixTrie[V]` with separate IPv4 and IPv6 roots.
 `insert` and `remove` return the previous value if present. `exact_match` and
 `longest_prefix_match` borrow values. Host bits have no effect on a route key.
-Each traversal consumes at most one edge per prefix or address bit. Removal
-prunes unused branches and recycles their slots. `len` counts stored routes.
+Each family starts with a six-bit index and grows to sixteen bits once it
+holds 1,024 routes. Longer prefixes share compressed radix subtrees. Shorter
+prefixes occupy separate slots, consulted from longest to shortest if the
+subtree has no match. Removal prunes unused branches and recycles their
+slots. `len` counts stored routes.
 
 `trie.new_set` creates an `IpSet`. `add_prefix` and `add_range` merge adjacent
 and overlapping intervals. Range bounds are inclusive. Reversed or mixed-family

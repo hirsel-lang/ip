@@ -328,3 +328,46 @@ fn maximal_cover_across_address_and_word_boundaries() -> Result[(), ()] {
     }
     Ok(())
 }
+
+@test
+fn wider_stride_preserves_short_routes_and_reused_slots() -> Result[(), ()] {
+    let mut t: trie.PrefixTrie[u64] = trie.new()
+    let mut routes: List[Route] = list.new()
+    for family in [ip("10.2.3.4"), ip("2001:db8:0:1::1")] {
+        let depths: List[u64] = [0, 5, 6, 7, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128]
+        for d in depths {
+            if d <= addr.width(family) {
+                let p = result.unwrap(prefix.new(family, d))
+                assert(trie.insert(mut t, p, d) == None)
+                list.push(mut routes, Route(p: clone(p), value: d))
+                verify(t, routes, family)
+            }
+        }
+    }
+    for i in 0u64 .. 1100 {
+        for a in [addr.v4(0x80000000 | int.narrow(i)), addr.v6(0x8000000000000000, i)] {
+            let p = result.unwrap(prefix.new(a, addr.width(a)))
+            assert(trie.insert(mut t, p, i) == None)
+            assert(option.copied(trie.longest_prefix_match(t, a)) == Some(i))
+        }
+    }
+    for i in 0u64 .. 1100 {
+        for a in [addr.v4(0x80000000 | int.narrow(i)), addr.v6(0x8000000000000000, i)] {
+            let p = result.unwrap(prefix.new(a, addr.width(a)))
+            assert(trie.remove(mut t, p) == Some(i))
+            verify(t, routes, a)
+        }
+    }
+    for r in routes {
+        assert(option.copied(trie.exact_match(t, r.p)) == Some(r.value))
+        verify(t, routes, prefix.broadcast(r.p))
+    }
+    while list.len(routes) != 0 {
+        let last = list.len(routes) - 1
+        let r = list.swap_remove(mut routes, last)
+        assert(trie.remove(mut t, r.p) == Some(r.value))
+        verify(t, routes, prefix.address(r.p))
+    }
+    assert(trie.len(t) == 0)
+    Ok(())
+}

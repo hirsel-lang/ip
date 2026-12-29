@@ -2,7 +2,7 @@ pkg_v1.Package(
     name: "hirsel.ai/ip",
     version: "1.0.0",
     min_hirsel: "0.5.0",
-    description: Some("IP address and CIDR arithmetic, special-purpose classification, binary radix lookup and coalescing IP sets."),
+    description: Some("IP address and CIDR arithmetic, special-purpose classification, indexed radix lookup and coalescing IP sets."),
     topics: Some(["ip", "ipv4", "ipv6", "cidr", "routing"]),
     charge: ChargeV1,
     sources: [
