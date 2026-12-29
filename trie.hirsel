@@ -1,5 +1,10 @@
 //! Indexed radix trees. The first stride grows only for large tables.
 
+// Route counts at which the directory widens to twelve and sixteen bits.
+const MEDIUM: u64 = 512
+
+const WIDE: u64 = 8192
+
 type Node[V]: shareable + send {
     hi: u64,
     lo: u64,
@@ -12,6 +17,7 @@ type Tree[V]: shareable + send {
     roots: List[u64],
     nodes: List[Node[V]],
     stride: u64,
+    skip: u64,
     short: u64,
     free: u64,
     count: u64,
@@ -23,7 +29,7 @@ pub opaque type PrefixTrie[V]: shareable + send {
 }
 
 fn empty[V]() -> Tree[V] {
-    Tree(roots: list.new(), nodes: list.new(), stride: 6, short: 0, free: 0, count: 0)
+    Tree(roots: list.new(), nodes: list.new(), stride: 6, skip: 0, short: 0, free: 0, count: 0)
 }
 
 pub fn new[V]() -> PrefixTrie[V] {
@@ -40,10 +46,11 @@ fn root(hi: u64, bits: u64) -> u64 {
 }
 
 fn side(hi: u64, lo: u64, depth: u64) -> u64 {
+    // A /128 node has no children, so either side is safe there.
     if depth < 64 {
         (hi << depth) >> 63
     } else {
-        (lo << (depth - 64)) >> 63
+        (lo << (depth & 63)) >> 63
     }
 }
 
@@ -77,7 +84,7 @@ fn link[V](mut t: Tree[V], bucket: u64, parent: u64, dir: u64, slot: u64) {
 }
 
 fn put[V](mut t: Tree[V], hi: u64, lo: u64, depth: u64, take value: V) -> Option[V] {
-    let bucket = root(hi, order.min(depth, t.stride))
+    let bucket = root(hi << t.skip, order.min(depth, t.stride))
     let mut i = t.roots[bucket]
     let mut parent = 0u64
     let mut dir = 0u64
@@ -119,8 +126,9 @@ fn put[V](mut t: Tree[V], hi: u64, lo: u64, depth: u64, take value: V) -> Option
     None
 }
 
-cold fn initialize[V](mut t: Tree[V], stride: u64) {
-    let mut old = replace(mut t.nodes, list.new())
+// Restore a full-address index when the networks cease to share /16.
+cold fn restore[V](mut t: Tree[V], stride: u64) {
+    let mut old = replace(mut t.nodes, list.with_capacity(order.max(16, t.count)))
     t.stride = stride
     t.roots = list.filled(2u64 << stride, 0)
     t.free = 0
@@ -134,11 +142,81 @@ cold fn initialize[V](mut t: Tree[V], stride: u64) {
     }
 }
 
-fn add[V](mut t: Tree[V], hi: u64, lo: u64, depth: u64, take value: V) -> Option[V] {
+// Promote only the first few levels. Longer subtrees move as a unit.
+// Each step adds at most six bits, hence at most six pending siblings.
+cold fn widen[V](mut t: Tree[V], stride: u64) {
+    let old = replace(mut t.roots, list.filled(2u64 << stride, 0))
+    let start = 1u64 << t.stride
+    list.copy_from_slice(mut t.roots, 0, list.slice(old, 0, start))
+    t.stride = stride
+    let mut pending: Inline[u64, 6] = [0; 6]
+    for i in start .. list.len(old) {
+        let mut count = 0u64
+        let mut slot = old[i]
+        while slot != 0 || count != 0 {
+            if slot == 0 {
+                count -= 1
+                slot = pending[count]
+                continue
+            }
+            let d = t.nodes[slot].depth
+            let hi = t.nodes[slot].hi << t.skip
+            if d >= stride + t.skip {
+                t.roots[root(hi, stride)] = slot
+                slot = 0
+            } else {
+                let left = t.nodes[slot].children[0]
+                let right = t.nodes[slot].children[1]
+                if right != 0 {
+                    pending[count] = right
+                    count += 1
+                }
+                if option.is_some(t.nodes[slot].value) {
+                    t.nodes[slot].children = [0; 2]
+                    t.roots[root(hi, d)] = slot
+                    t.short |= 1u64 << d
+                } else {
+                    recycle(mut t, slot)
+                }
+                slot = left
+            }
+        }
+    }
+}
+
+cold fn prepare[V](mut t: Tree[V], hi: u64, depth: u64) {
     if list.len(t.roots) == 0 {
-        initialize(mut t, 6)
-    } else if t.stride == 6 && t.count >= 1024 {
-        initialize(mut t, 16)
+        t.roots = list.filled(128, 0u64)
+        t.nodes = list.with_capacity(64)
+        list.push(mut t.nodes, Node(hi: 0, lo: 0, depth: 0, children: [0; 2], value: None))
+    } else if t.skip != 0 && (depth < 32 || hi >> 48 != t.nodes[0].hi) {
+        t.skip = 0
+        let bits = t.stride
+        restore(mut t, bits)
+    } else if t.count == 1
+        && t.skip == 0
+        && depth >= 32
+        && list.len(t.nodes) == 2
+        && t.nodes[1].depth >= 32
+        && t.nodes[1].hi >> 48 == hi >> 48 {
+        // Leave the common /16 out of the index. Every node still
+        // checks its full address, including those sixteen bits.
+        let first = t.nodes[1].hi
+        t.roots[root(first, t.stride)] = 0
+        t.nodes[0].hi = first >> 48
+        t.skip = 16
+        t.roots[root(first << 16, t.stride)] = 1
+    }
+    if t.stride == 6 && t.count >= MEDIUM {
+        widen(mut t, 12)
+    } else if t.stride == 12 && t.count >= WIDE {
+        widen(mut t, 16)
+    }
+}
+
+fn add[V](mut t: Tree[V], hi: u64, lo: u64, depth: u64, take value: V) -> Option[V] {
+    if t.skip != 0 || t.count <= 1 || t.count == MEDIUM || t.count == WIDE {
+        prepare(mut t, hi, depth)
     }
     put(mut t, hi, lo, depth, take value)
 }
@@ -156,7 +234,7 @@ fn find[V](t: Tree[V], hi: u64, lo: u64, depth: u64) -> Option[View[V]] in t {
     if t.count == 0 {
         return None
     }
-    let mut i = t.roots[root(hi, order.min(depth, t.stride))]
+    let mut i = t.roots[root(hi << t.skip, order.min(depth, t.stride))]
     while i != 0 {
         let n = t.nodes[i]
         if n.depth > depth || common(hi, lo, n.hi, n.lo) < n.depth {
@@ -186,7 +264,7 @@ fn lookup[V](t: Tree[V], hi: u64, lo: u64) -> Option[View[V]] in t {
         return None
     }
     let mut best = 0u64
-    let mut i = t.roots[root(hi, t.stride)]
+    let mut i = t.roots[root(hi << t.skip, t.stride)]
     while i != 0 {
         let node = t.nodes[i]
         let d = node.depth
@@ -195,9 +273,6 @@ fn lookup[V](t: Tree[V], hi: u64, lo: u64) -> Option[View[V]] in t {
         }
         if option.is_some(node.value) {
             best = i
-        }
-        if d == 128 {
-            break
         }
         i = node.children[side(hi, lo, d)]
     }
@@ -230,7 +305,7 @@ fn erase[V](mut t: Tree[V], hi: u64, lo: u64, depth: u64) -> Option[V] {
     if t.count == 0 {
         return None
     }
-    let bucket = root(hi, order.min(depth, t.stride))
+    let bucket = root(hi << t.skip, order.min(depth, t.stride))
     let mut i = t.roots[bucket]
     let mut parent = 0u64
     let mut grand = 0u64

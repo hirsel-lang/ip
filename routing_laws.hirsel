@@ -329,14 +329,84 @@ fn maximal_cover_across_address_and_word_boundaries() -> Result[(), ()] {
     Ok(())
 }
 
+// Use the second octet and second IPv6 group as indexes, then add
+// an unrelated network. It must not alias an existing route.
+fn shared_leading_bits() {
+    let mut t: trie.PrefixTrie[u64] = trie.new()
+    for i in 0u64 .. 600 {
+        for a in [
+            addr.v4(0x0a000000 | int.narrow(i << 8)),
+            addr.v6(0x2001000000000000 | (i << 32), 0),
+        ] {
+            let d = if addr.width(a) == 32 {
+                24u64
+            } else {
+                48u64
+            }
+            assert(trie.insert(mut t, result.unwrap(prefix.new(a, d)), i) == None)
+        }
+    }
+    assert(trie.insert(mut t, net("10.0.0.0/8"), 900) == None)
+    for a in [ip("11.0.0.1"), ip("2002::1")] {
+        assert(!option.is_some(trie.longest_prefix_match(t, a)))
+        let d = if addr.width(a) == 32 {
+            24u64
+        } else {
+            48u64
+        }
+        let p = result.unwrap(prefix.new(a, d))
+        assert(!option.is_some(trie.exact_match(t, p)))
+        assert(trie.remove(mut t, p) == None)
+        assert(trie.insert(mut t, p, 901) == None)
+        assert(option.copied(trie.longest_prefix_match(t, a)) == Some(901))
+    }
+    for i in 0u64 .. 600 {
+        assert(
+            option.copied(trie.longest_prefix_match(t, addr.v4(0x0a0000ff | int.narrow(i << 8))))
+                == Some(i),
+        )
+        assert(
+            option.copied(trie.longest_prefix_match(t, addr.v6(0x2001000000000000 | (i << 32), 1)))
+                == Some(i),
+        )
+    }
+    assert(option.copied(trie.longest_prefix_match(t, ip("10.255.0.1"))) == Some(900))
+}
+
 @test
 fn wider_stride_preserves_short_routes_and_reused_slots() -> Result[(), ()] {
+    shared_leading_bits()
     let mut t: trie.PrefixTrie[u64] = trie.new()
     let mut routes: List[Route] = list.new()
     for family in [ip("10.2.3.4"), ip("2001:db8:0:1::1")] {
         let depths: List[
             u64,
-        ] = [0, 5, 6, 7, 8, 15, 16, 17, 19, 20, 23, 24, 27, 28, 31, 32, 63, 64, 65, 127, 128]
+        ] = [
+            0,
+            5,
+            6,
+            7,
+            8,
+            9,
+            11,
+            12,
+            15,
+            16,
+            17,
+            19,
+            20,
+            23,
+            24,
+            27,
+            28,
+            31,
+            32,
+            63,
+            64,
+            65,
+            127,
+            128,
+        ]
         for d in depths {
             if d <= addr.width(family) {
                 let p = result.unwrap(prefix.new(family, d))
@@ -346,14 +416,28 @@ fn wider_stride_preserves_short_routes_and_reused_slots() -> Result[(), ()] {
             }
         }
     }
-    for i in 0u64 .. 1100 {
+    // Split a dense /8 while the directory is still narrow. The
+    // shorter routes must surface as the /24s disappear.
+    for i in 0u64 .. 96 {
+        let a = addr.v4(0x0a000000 | int.narrow(i << 16))
+        let p = result.unwrap(prefix.new(a, 24))
+        assert(trie.insert(mut t, p, 200 + i) == None)
+    }
+    for i in 0u64 .. 96 {
+        let a = addr.v4(0x0a0000ff | int.narrow(i << 16))
+        let p = result.unwrap(prefix.new(a, 24))
+        assert(option.copied(trie.longest_prefix_match(t, a)) == Some(200 + i))
+        assert(trie.remove(mut t, p) == Some(200 + i))
+        verify(t, routes, a)
+    }
+    for i in 0u64 .. 8200 {
         for a in [addr.v4(0x80000000 | int.narrow(i)), addr.v6(0x8000000000000000, i)] {
             let p = result.unwrap(prefix.new(a, addr.width(a)))
             assert(trie.insert(mut t, p, i) == None)
             assert(option.copied(trie.longest_prefix_match(t, a)) == Some(i))
         }
     }
-    for i in 0u64 .. 1100 {
+    for i in 0u64 .. 8200 {
         for a in [addr.v4(0x80000000 | int.narrow(i)), addr.v6(0x8000000000000000, i)] {
             let p = result.unwrap(prefix.new(a, addr.width(a)))
             assert(trie.remove(mut t, p) == Some(i))

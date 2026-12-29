@@ -81,9 +81,12 @@ yield one canonical prefix. Shorter or out-of-range lengths are errors.
 `trie.new` creates a `PrefixTrie[V]` with separate IPv4 and IPv6 roots.
 `insert` and `remove` return the previous value if present. `exact_match` and
 `longest_prefix_match` borrow values. Host bits have no effect on a route key.
-IPv4 starts with an eight-bit index and IPv6 with six bits. Each index
-grows to sixteen bits after 1,024 routes. IPv4 packs longer prefixes into
-blocks and splits full blocks on four address bits at a time. IPv6 uses
+IPv4 starts with an eight-bit index and IPv6 with six bits. The index
+grows in steps to twelve and then sixteen bits. When the initial routes
+share a leading IPv4 octet or IPv6 group, the index can skip those bits.
+Inserting a shorter or unrelated network restores the full address index.
+IPv4 packs longer prefixes into blocks, splitting on four bits at a time
+even in small tables. Each leaf holds at most 32 routes. IPv6 uses
 compressed radix subtrees. Shorter prefixes occupy separate slots, consulted
 from longest to shortest if the subtree has no match. Removal prunes unused
 branches and recycles their slots. `len` counts stored routes.

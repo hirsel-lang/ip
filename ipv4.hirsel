@@ -7,21 +7,37 @@ const SLOT: u64 = 0x3ffffffff
 
 const BRANCH: u64 = 1u64 << 63
 
-const LIMIT: u64 = 32
+// XOR the address with this leading one to distinguish root slots by
+// length. When all routes share an octet, use the bit just after it
+// instead, cancelling the octet in the same XOR.
+const FULL4: u64 = 1u64 << 32
 
-// A leaf header packs (start, count). Before growth one bucket may
-// contain all 1024 keys. Afterwards a full leaf splits on four bits.
-// At /28 there are at most 31 distinct prefixes left, including /28.
-const SIZE: u64 = 0x7ff
+// A wider leaf saves a dependent load at /16. At shallower strides
+// split earlier so that small clustered tables stay cheap to search.
+fn limit4(stride: u64) -> u64 {
+    if stride == 16 {
+        32u64
+    } else {
+        16u64
+    }
+}
 
+// Leaf headers pack (start, count). A terminal /28 can contain at
+// most 31 prefixes. A branch's short leaf has at most 15.
+const SIZE: u64 = 63
+
+// roots starts with the directory. Groups and power-of-two leaf
+// blocks share the rest of the allocation. keys and values have the
+// same live indices, so a lookup only needs to fetch the value.
 type Routes4[V]: shareable + send {
     roots: List[u64],
-    words: List[u64],
-    free: Inline[u64, 11],
+    free: Inline[u64, 6],
     values: List[V],
     keys: List[u64],
+    next: u64,
     groups: u64,
     stride: u64,
+    marker: u64,
     short: u64,
     count: u64,
 }
@@ -29,19 +45,24 @@ type Routes4[V]: shareable + send {
 fn new4[V]() -> Routes4[V] {
     Routes4(
         roots: list.new(),
-        words: list.new(),
-        free: [0; 11],
+        free: [0; 6],
         values: list.new(),
         keys: list.new(),
+        next: 512,
         groups: 0,
         stride: 8,
+        marker: FULL4,
         short: 0,
         count: 0,
     )
 }
 
-fn bucket4(ip: u64, d: u64) -> u64 {
-    (0x100000000 | ip) >> (32 - d)
+fn bucket4[V](t: Routes4[V], ip: u64, d: u64) -> u64 {
+    (ip ^ t.marker) >> (32 - d)
+}
+
+fn outside4[V](t: Routes4[V], ip: u64, d: u64) -> bool {
+    t.marker != FULL4 && (d < 8 || (ip ^ t.marker) >> 24 != 1)
 }
 
 fn key4(ip: u64, d: u64) -> u64 {
@@ -50,36 +71,43 @@ fn key4(ip: u64, d: u64) -> u64 {
 }
 
 fn release4[V](mut t: Routes4[V], start: u64, k: u64) {
-    t.words[start] = t.free[k]
+    t.roots[start] = t.free[k]
     t.free[k] = start
+}
+
+fn reserve4[V](mut t: Routes4[V], n: u64) -> u64 {
+    let start = t.next
+    t.next += n
+    if t.next > list.len(t.roots) {
+        list.fill(mut t.roots, 256, 0)
+    }
+    start
 }
 
 fn block4[V](mut t: Routes4[V], k: u64) -> u64 {
     let at = t.free[k]
     if at != 0 {
-        t.free[k] = t.words[at]
+        t.free[k] = t.roots[at]
         return at
     }
-    let start = list.len(t.words)
-    list.fill(mut t.words, 1u64 << k, 0)
-    start
+    reserve4(mut t, 1u64 << k)
 }
 
 fn append4[V](mut t: Routes4[V], bucket: u64, word: u64) {
     let head = t.roots[bucket]
     let n = head & SIZE
-    let mut at = head >> 11
+    let mut at = head >> 6
     if n == 0 {
-        at = block4(mut t, 0)
-    } else if (n & (n - 1)) == 0 {
+        at = block4(mut t, 1)
+    } else if n >= 2 && (n & (n - 1)) == 0 {
         let k: u64 = int.widen(int.trailing_zeros(n))
         let next = block4(mut t, k + 1)
-        list.copy_within(mut t.words, at, next, n)
+        list.copy_within(mut t.roots, at, next, n)
         release4(mut t, at, k)
         at = next
     }
-    t.words[at + n] = word
-    t.roots[bucket] = (at << 11) | (n + 1)
+    t.roots[at + n] = word
+    t.roots[bucket] = (at << 6) | (n + 1)
 }
 
 // A branch points at sixteen children, a leaf for prefixes ending
@@ -87,18 +115,18 @@ fn append4[V](mut t: Routes4[V], bucket: u64, word: u64) {
 // Empty groups reuse the counter as a free-list link.
 fn group4[V](mut t: Routes4[V], bucket: u64, shift: u64) {
     let head = t.roots[bucket]
-    let start = head >> 11
+    let start = head >> 6
     let mut group = t.groups
     if group == 0 {
-        group = list.len(t.roots)
-        list.fill(mut t.roots, 18, 0)
+        group = reserve4(mut t, 18)
     } else {
         t.groups = t.roots[group + 17]
     }
     t.roots[bucket] = BRANCH | group
-    t.roots[group + 17] = LIMIT
-    for i in start .. start + LIMIT {
-        let w = t.words[i]
+    let n = head & SIZE
+    t.roots[group + 17] = n
+    for i in start .. start + n {
+        let w = t.roots[i]
         let branch = if (w >> 58) < 24 - shift {
             16u64
         } else {
@@ -106,12 +134,12 @@ fn group4[V](mut t: Routes4[V], bucket: u64, shift: u64) {
         }
         append4(mut t, group + branch, w)
     }
-    release4(mut t, start, 5)
+    release4(mut t, start, int.widen(int.trailing_zeros(n)))
 }
 
 fn descend4[V](t: Routes4[V], ip: u64, d: u64) -> u64 {
-    let mut bucket = bucket4(ip, order.min(d, t.stride))
-    let mut shift = 12u64
+    let mut bucket = bucket4(t, ip, order.min(d, t.stride))
+    let mut shift = 28u64 - t.stride
     while t.roots[bucket] >= BRANCH {
         let group = t.roots[bucket] ^ BRANCH
         if d < 32 - shift {
@@ -124,58 +152,55 @@ fn descend4[V](t: Routes4[V], ip: u64, d: u64) -> u64 {
 }
 
 fn insert4[V](mut t: Routes4[V], ip: u64, d: u64, w: u64) {
-    let mut bucket = bucket4(ip, t.stride)
-    if t.stride == 16 {
-        let mut shift = 12u64
-        while shift > 0 {
-            let head = t.roots[bucket]
-            if head < BRANCH {
-                if head & SIZE < LIMIT {
-                    break
-                }
-                group4(mut t, bucket, shift)
-            }
-            let group = t.roots[bucket] ^ BRANCH
-            t.roots[group + 17] += 1
-            if d < 32 - shift {
-                bucket = group + 16
+    let mut bucket = bucket4(t, ip, t.stride)
+    let mut shift = 28u64 - t.stride
+    while shift > 0 {
+        let head = t.roots[bucket]
+        if head < BRANCH {
+            if head & SIZE < limit4(t.stride) {
                 break
             }
-            bucket = group + ((ip >> shift) & 15)
-            shift -= 4
+            group4(mut t, bucket, shift)
         }
+        let group = t.roots[bucket] ^ BRANCH
+        t.roots[group + 17] += 1
+        if d < 32 - shift {
+            bucket = group + 16
+            break
+        }
+        bucket = group + ((ip >> shift) & 15)
+        shift -= 4
     }
     append4(mut t, bucket, w)
 }
 
-cold fn grow4[V](mut t: Routes4[V]) {
-    let roots = replace(mut t.roots, list.filled(131072, 0u64))
-    let words = replace(mut t.words, [0u64])
-    t.free = [0; 11]
-    t.stride = 16
-    for i in 1u64 .. 256 {
-        t.roots[i] = roots[i]
+cold fn grow4[V](mut t: Routes4[V], stride: u64) {
+    t.stride = stride
+    t.short = 0
+    t.next = if t.marker == FULL4 {
+        2u64 << stride
+    } else {
+        2u64 << (stride - 8)
     }
-    for i in 256u64 .. 512 {
-        let head = roots[i]
-        for j in 0u64 .. (head & SIZE) {
-            let w = words[(head >> 11) + j]
-            let d = (w >> 58) + 8
-            let ip = ((i & 255) << 24) | ((w >> 34) & 0xffffff)
-            if d < 16 {
-                t.short |= 1u64 << d
-                t.roots[bucket4(ip, d)] = w & SLOT
-            } else {
-                insert4(mut t, ip, d, w)
-            }
+    t.roots = list.filled(t.next + t.count * 2, 0)
+    t.groups = 0
+    t.free = [0; 6]
+    for i in 0u64 .. t.count {
+        let ip = t.keys[i] >> 6
+        let d = t.keys[i] & 63
+        if d < t.stride {
+            t.short |= 1u64 << d
+            t.roots[bucket4(t, ip, d)] = i + 1
+        } else {
+            insert4(mut t, ip, d, key4(ip, d) | (i + 1))
         }
     }
 }
 
 fn locate4[V](t: Routes4[V], head: u64, key: u64) -> u64 {
-    let start = head >> 11
+    let start = head >> 6
     for at in start .. start + (head & SIZE) {
-        if t.words[at] & 0xfffffffc00000000 == key {
+        if t.roots[at] & 0xfffffffc00000000 == key {
             return at
         }
     }
@@ -184,12 +209,44 @@ fn locate4[V](t: Routes4[V], head: u64, key: u64) -> u64 {
 
 fn add4[V](mut t: Routes4[V], ip: u64, d: u64, take value: V) -> Option[V] {
     if list.len(t.roots) == 0 {
-        t.roots = list.filled(512, 0u64)
-        list.push(mut t.words, 0)
-    } else if t.stride == 8 && t.count >= 1024 {
-        grow4(mut t)
+        t.roots = list.filled(512 + 96, 0u64)
+        t.keys = list.filled(32, 0u64)
+        t.values = list.with_capacity(32)
+    } else if t.count == 1
+        && t.stride == 8
+        && d >= 16
+        && (t.keys[0] & 63) >= 16
+        && t.keys[0] >> 30 == ip >> 24 {
+        // Move the sole leaf to an index on the second octet. After
+        // removals the survivor can still be below a branch.
+        let first = t.keys[0] >> 6
+        let bucket = bucket4(t, first, 8)
+        let word = t.roots[bucket]
+        if word < BRANCH {
+            t.roots[bucket] = 0
+            t.marker = (ip & 0xff000000) ^ 0x1000000
+            t.stride = 16
+            t.short = 0
+            t.roots[bucket4(t, first, 16)] = word
+        }
+    } else if outside4(t, ip, d) {
+        // A shorter or unrelated network needs the full address again.
+        t.marker = FULL4
+        let stride = if t.count < MEDIUM {
+            8u64
+        } else if t.count < WIDE {
+            12u64
+        } else {
+            16u64
+        }
+        grow4(mut t, stride)
+    } else if t.count == MEDIUM && (t.stride == 8 || (t.stride == 16 && t.marker != FULL4)) {
+        let bits = t.stride + 4
+        grow4(mut t, bits)
+    } else if t.count == WIDE && t.stride == 12 {
+        grow4(mut t, 16)
     }
-    let root = bucket4(ip, order.min(d, t.stride))
+    let root = bucket4(t, ip, order.min(d, t.stride))
     let first = t.roots[root]
     let head = if first >= BRANCH {
         t.roots[descend4(t, ip, d)]
@@ -201,19 +258,26 @@ fn add4[V](mut t: Routes4[V], ip: u64, d: u64, take value: V) -> Option[V] {
         let slot = if d < t.stride {
             head
         } else {
-            t.words[locate4(t, head, key)] & SLOT
+            t.roots[locate4(t, head, key)] & SLOT
         }
         if slot != 0 {
             return Some(replace(mut t.values[slot - 1], take value))
         }
     }
-    list.push(mut t.keys, (ip << 6) | d)
+    if list.len(t.keys) == t.count {
+        list.fill(mut t.keys, t.count, 0)
+    }
+    t.keys[t.count] = (ip << 6) | d
     list.push(mut t.values, take value)
     let slot = list.len(t.values)
     if d < t.stride {
         t.roots[root] = slot
         t.short |= 1u64 << d
-    } else if first < BRANCH && (first & SIZE) < LIMIT {
+    } else if first == 0 && t.free[1] == 0 {
+        let start = reserve4(mut t, 2)
+        t.roots[start] = key | slot
+        t.roots[root] = (start << 6) | 1
+    } else if first < BRANCH && (first & SIZE) < limit4(t.stride) {
         append4(mut t, root, key | slot)
     } else {
         insert4(mut t, ip, d, key | slot)
@@ -223,14 +287,14 @@ fn add4[V](mut t: Routes4[V], ip: u64, d: u64, take value: V) -> Option[V] {
 }
 
 fn find4[V](t: Routes4[V], ip: u64, d: u64) -> Option[View[V]] in t {
-    if t.count == 0 {
+    if t.count == 0 || outside4(t, ip, d) {
         return None
     }
     let head = t.roots[descend4(t, ip, d)]
     let slot = if d < t.stride {
         head
     } else {
-        t.words[locate4(t, head, key4(ip, d))] & SLOT
+        t.roots[locate4(t, head, key4(ip, d))] & SLOT
     }
     if slot == 0 {
         None
@@ -242,11 +306,11 @@ fn find4[V](t: Routes4[V], ip: u64, d: u64) -> Option[View[V]] in t {
 // Align the suffixes at the top of each word. Value bits fall below
 // the last address bit and cannot change the matching prefix length.
 fn longest4[V](t: Routes4[V], head: u64, ip: u64) -> u64 {
-    let start = head >> 11
+    let start = head >> 6
     let mut best = 0u64
     let bits = ip << 40
     for at in start .. start + (head & SIZE) {
-        let w = t.words[at]
+        let w = t.roots[at]
         let n: u64 = int.widen(int.leading_zeros(bits ^ (w << 6)))
         let matched = if n >= w >> 58 {
             w
@@ -259,16 +323,19 @@ fn longest4[V](t: Routes4[V], head: u64, ip: u64) -> u64 {
 }
 
 fn lookup4[V](t: Routes4[V], ip: u64) -> Option[View[V]] in t {
-    if t.count == 0 {
+    if t.count == 0 || outside4(t, ip, 32) {
         return None
     }
-    let mut head = t.roots[bucket4(ip, t.stride)]
+    let mut head = t.roots[bucket4(t, ip, t.stride)]
     let mut best = 0u64
-    let mut shift = 12u64
+    let mut shift = 28u64 - t.stride
     while head >= BRANCH {
         let group = head ^ BRANCH
         head = t.roots[group + ((ip >> shift) & 15)]
-        best = order.max(best, longest4(t, t.roots[group + 16], ip))
+        let short = t.roots[group + 16]
+        if short != 0 {
+            best = order.max(best, longest4(t, short, ip))
+        }
         shift -= 4
     }
     best = order.max(best, longest4(t, head, ip))
@@ -276,7 +343,7 @@ fn lookup4[V](t: Routes4[V], ip: u64) -> Option[View[V]] in t {
     let mut lengths = t.short
     while slot == 0 && lengths != 0 {
         let d = 63u64 - int.widen(int.leading_zeros(lengths))
-        slot = t.roots[bucket4(ip, d)]
+        slot = t.roots[bucket4(t, ip, d)]
         lengths ^= 1u64 << d
     }
     if slot == 0 {
@@ -287,7 +354,7 @@ fn lookup4[V](t: Routes4[V], ip: u64) -> Option[View[V]] in t {
 }
 
 fn erase4[V](mut t: Routes4[V], ip: u64, d: u64) -> Option[V] {
-    if t.count == 0 {
+    if t.count == 0 || outside4(t, ip, d) {
         return None
     }
     let bucket = descend4(t, ip, d)
@@ -303,25 +370,25 @@ fn erase4[V](mut t: Routes4[V], ip: u64, d: u64) -> Option[V] {
         if at == 0 {
             return None
         }
-        slot = t.words[at] & SLOT
+        slot = t.roots[at] & SLOT
         let n = (head & SIZE) - 1
-        let start = head >> 11
-        t.words[at] = t.words[start + n]
+        let start = head >> 6
+        t.roots[at] = t.roots[start + n]
         if n == 0 {
-            release4(mut t, start, 0)
+            release4(mut t, start, 1)
             t.roots[bucket] = 0
-        } else if (n & (n - 1)) == 0 {
+        } else if n >= 2 && (n & (n - 1)) == 0 {
             let k: u64 = int.widen(int.trailing_zeros(n))
             let next = block4(mut t, k)
-            list.copy_within(mut t.words, start, next, n)
+            list.copy_within(mut t.roots, start, next, n)
             release4(mut t, start, k + 1)
-            t.roots[bucket] = (next << 11) | n
+            t.roots[bucket] = (next << 6) | n
         } else {
             t.roots[bucket] = head - 1
         }
     }
-    let mut parent = bucket4(ip, order.min(d, t.stride))
-    let mut shift = 12u64
+    let mut parent = bucket4(t, ip, order.min(d, t.stride))
+    let mut shift = 28u64 - t.stride
     while t.roots[parent] >= BRANCH {
         let group = t.roots[parent] ^ BRANCH
         t.roots[group + 17] -= 1
@@ -338,10 +405,10 @@ fn erase4[V](mut t: Routes4[V], ip: u64, d: u64) -> Option[V] {
     }
     // Keep values contiguous. Only the tail route changes slots.
     let index = slot - 1
-    let _ = list.swap_remove(mut t.keys, index)
     t.count -= 1
     if index < t.count {
-        let last = t.keys[index]
+        let last = t.keys[t.count]
+        t.keys[index] = last
         let bits = last >> 6
         let depth = last & 63
         let dest = descend4(t, bits, depth)
@@ -350,7 +417,7 @@ fn erase4[V](mut t: Routes4[V], ip: u64, d: u64) -> Option[V] {
         } else {
             let key = key4(bits, depth)
             let at = locate4(t, t.roots[dest], key)
-            t.words[at] = key | slot
+            t.roots[at] = key | slot
         }
     }
     Some(list.swap_remove(mut t.values, index))
